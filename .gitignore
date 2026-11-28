@@ -1,0 +1,19 @@
+## .NET Core / Visual Studio
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.key
+publish/
+installer/staging/
+installer/prereqs/
+installer/output/

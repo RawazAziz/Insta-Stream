@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.17763.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+    <ApplicationIcon>Assets\instastream.ico</ApplicationIcon>
+    <NoWarn>$(NoWarn);NU1603</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\instastream.ico" />
+    <Resource Include="Assets\instastream-logo.png" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.0" />
+    <PackageReference Include="Xceed.Wpf.AvalonDock" Version="5.0.25228.6150" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\InstaStream.Core\InstaStream.Core.csproj" />
+    <ProjectReference Include="..\InstaStream.Engine\InstaStream.Engine.csproj" />
+    <ProjectReference Include="..\InstaStream.Data\InstaStream.Data.csproj" />
+    <ProjectReference Include="..\InstaStream.Web\InstaStream.Web.csproj" />
+  </ItemGroup>
+</Project>

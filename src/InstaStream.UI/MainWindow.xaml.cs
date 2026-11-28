@@ -1,0 +1,808 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using InstaStream.Engine.Services;
+using InstaStream.UI.ViewModels;
+
+namespace InstaStream.UI;
+
+public partial class MainWindow : Window
+{
+    private readonly HotkeyService? _hotkeyService;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContextChanged += (_, ev) => RundownContextMenu.DataContext = ev.NewValue;
+    }
+
+    public MainWindow(MainWindowViewModel viewModel, HotkeyService? hotkeyService = null) : this()
+    {
+        DataContext = viewModel;
+        RundownContextMenu.DataContext = viewModel;
+        _hotkeyService = hotkeyService;
+    }
+
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        if (e.Key == Key.Delete &&
+            e.OriginalSource is not TextBoxBase &&
+            e.OriginalSource is not PasswordBox &&
+            e.OriginalSource is not ComboBox &&
+            e.OriginalSource is not ComboBoxItem &&
+            e.OriginalSource is not MenuItem &&
+            RundownGrid.IsKeyboardFocusWithin &&
+            DataContext is MainWindowViewModel vm &&
+            (vm.SelectedItemsCount > 0 || vm.SelectedItem != null))
+        {
+            _ = vm.RemoveMediaAsync();
+            e.Handled = true;
+            return;
+        }
+
+        if (_hotkeyService != null &&
+            e.OriginalSource is not TextBoxBase &&
+            e.OriginalSource is not PasswordBox &&
+            e.OriginalSource is not ComboBox &&
+            e.OriginalSource is not ComboBoxItem &&
+            e.OriginalSource is not MenuItem)
+        {
+            if (_hotkeyService.TryDispatchKey(e.Key, Keyboard.Modifiers))
+            {
+                e.Handled = true;
+                return;
+            }
+        }
+        base.OnPreviewKeyDown(e);
+    }
+
+    private void SeekSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.IsUserSeeking = true;
+        }
+    }
+
+    private async void SeekSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm && sender is Slider slider)
+        {
+            vm.IsUserSeeking = false;
+            await vm.SeekToSecondsAsync(slider.Value);
+        }
+    }
+
+    private void SeekSlider_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.IsUserSeeking = false;
+        }
+    }
+
+    private void PvwSeekSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.IsUserSeekingPvw = true;
+        }
+    }
+
+    private async void PvwSeekSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm && sender is Slider slider)
+        {
+            vm.IsUserSeekingPvw = false;
+            await vm.SeekPvwToSecondsAsync(slider.Value);
+        }
+    }
+
+    private void PvwSeekSlider_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.IsUserSeekingPvw = false;
+        }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        (DataContext as MainWindowViewModel)?.Cleanup();
+        base.OnClosed(e);
+    }
+
+    private void RundownGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.SetSelectedItems(RundownGrid.SelectedItems.OfType<PlaylistItemViewModel>());
+        }
+    }
+
+    private const string RundownDragFormat = "InstaStream.RundownItems";
+    private Point _dragStartPoint;
+    private PlaylistItemViewModel? _dragCandidateItem;
+    private PlaylistItemViewModel? _pendingCollapseToItem;
+    private List<PlaylistItemViewModel>? _dragSelectionSnapshot;
+    private DataGridRow? _dropHighlightRow;
+
+    private static T? FindVisualAncestor<T>(DependencyObject? current) where T : DependencyObject
+    {
+        while (current != null)
+        {
+            if (current is T matched) return matched;
+            current = current is System.Windows.Media.Visual || current is System.Windows.Media.Media3D.Visual3D
+                ? System.Windows.Media.VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return null;
+    }
+
+    private static T? FindVisualDescendant<T>(DependencyObject? root) where T : DependencyObject
+    {
+        if (root == null) return null;
+        int count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+            if (child is T matched) return matched;
+            var nested = FindVisualDescendant<T>(child);
+            if (nested != null) return nested;
+        }
+        return null;
+    }
+
+    private void RundownGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _dragCandidateItem = null;
+        _pendingCollapseToItem = null;
+        _dragSelectionSnapshot = null;
+
+        if (sender is not DataGrid grid || DataContext is not MainWindowViewModel vm || e.OriginalSource is not DependencyObject dep)
+        {
+            return;
+        }
+
+        // Ignore clicks on headers, scrollbars, buttons, or interactive inputs
+        if (FindVisualAncestor<DataGridColumnHeader>(dep) != null ||
+            FindVisualAncestor<ScrollBar>(dep) != null ||
+            FindVisualAncestor<ButtonBase>(dep) != null)
+        {
+            return;
+        }
+
+        var row = FindVisualAncestor<DataGridRow>(dep);
+        if (row?.Item is not PlaylistItemViewModel rowVm) return;
+
+        bool modifiersHeld = (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0;
+        if (modifiersHeld) return;
+
+        // Manage plain single-row selection cleanly without DataGrid drag-selection stealing mouse capture
+        if (row.IsSelected && grid.SelectedItems.Count > 1)
+        {
+            _pendingCollapseToItem = rowVm;
+            _dragSelectionSnapshot = grid.SelectedItems.OfType<PlaylistItemViewModel>()
+                .OrderBy(i => i.Index)
+                .ToList();
+        }
+        else
+        {
+            grid.SelectedItems.Clear();
+            grid.SelectedItem = rowVm;
+            row.IsSelected = true;
+            vm.SelectedItem = rowVm;
+            _dragSelectionSnapshot = new List<PlaylistItemViewModel> { rowVm };
+            vm.SetSelectedItems(_dragSelectionSnapshot);
+        }
+
+        _dragStartPoint = e.GetPosition(grid);
+        _dragCandidateItem = rowVm;
+
+        if (!grid.IsKeyboardFocusWithin)
+        {
+            grid.Focus();
+        }
+        row.Focus();
+        e.Handled = true;
+    }
+
+    private void RundownGrid_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_pendingCollapseToItem != null && DataContext is MainWindowViewModel vm)
+        {
+            var clicked = _pendingCollapseToItem;
+            RundownGrid.SelectedItems.Clear();
+            RundownGrid.SelectedItem = clicked;
+            vm.SelectedItem = clicked;
+            vm.SetSelectedItems(new[] { clicked });
+        }
+
+        _pendingCollapseToItem = null;
+        _dragCandidateItem = null;
+        _dragSelectionSnapshot = null;
+    }
+
+    private void RundownGrid_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed || _dragCandidateItem == null)
+        {
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                _dragCandidateItem = null;
+                _pendingCollapseToItem = null;
+                _dragSelectionSnapshot = null;
+            }
+            return;
+        }
+        if (sender is not DataGrid grid || DataContext is not MainWindowViewModel vm) return;
+
+        var pos = e.GetPosition(grid);
+        if (Math.Abs(pos.X - _dragStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(pos.Y - _dragStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+        {
+            return;
+        }
+
+        var dragItems = _dragSelectionSnapshot is { Count: > 0 }
+            ? _dragSelectionSnapshot
+            : new List<PlaylistItemViewModel> { _dragCandidateItem };
+
+        _dragCandidateItem = null;
+        _pendingCollapseToItem = null;
+        _dragSelectionSnapshot = null;
+
+        RestoreGridSelection(dragItems);
+        vm.SetSelectedItems(dragItems);
+
+        if (Mouse.Captured != null)
+        {
+            Mouse.Capture(null);
+        }
+
+        var data = new DataObject(RundownDragFormat, dragItems);
+        try
+        {
+            DragDrop.DoDragDrop(grid, data, DragDropEffects.Move);
+        }
+        finally
+        {
+            ClearDropTargetHighlight();
+        }
+    }
+
+    private void RundownGrid_DragOver(object sender, DragEventArgs e)
+    {
+        bool isRundownDrag = e.Data.GetDataPresent(RundownDragFormat);
+        bool isFileDrop = e.Data.GetDataPresent(DataFormats.FileDrop);
+
+        if (!isRundownDrag && !isFileDrop)
+        {
+            ClearDropTargetHighlight();
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+
+        e.Effects = isRundownDrag ? DragDropEffects.Move : DragDropEffects.Copy;
+        e.Handled = true;
+
+        AutoScrollRundownDuringDrag(e.GetPosition(RundownGrid));
+        UpdateDropTargetHighlight(e.OriginalSource as DependencyObject);
+    }
+
+    private void RundownGrid_DragLeave(object sender, DragEventArgs e)
+    {
+        var pos = e.GetPosition(RundownGrid);
+        if (pos.X < 0 || pos.Y < 0 || pos.X >= RundownGrid.ActualWidth || pos.Y >= RundownGrid.ActualHeight)
+        {
+            ClearDropTargetHighlight();
+        }
+    }
+
+    private void AutoScrollRundownDuringDrag(Point pos)
+    {
+        var sv = FindVisualDescendant<ScrollViewer>(RundownGrid);
+        if (sv == null) return;
+
+        const double edgeZone = 32.0;
+        const double headerAllowance = 26.0;
+        if (pos.Y > headerAllowance && pos.Y < headerAllowance + edgeZone)
+        {
+            sv.ScrollToVerticalOffset(Math.Max(0, sv.VerticalOffset - 1));
+        }
+        else if (pos.Y > RundownGrid.ActualHeight - edgeZone)
+        {
+            sv.ScrollToVerticalOffset(sv.VerticalOffset + 1);
+        }
+    }
+
+    private void UpdateDropTargetHighlight(DependencyObject? source)
+    {
+        var targetRow = source != null ? FindVisualAncestor<DataGridRow>(source) : null;
+        if (ReferenceEquals(targetRow, _dropHighlightRow)) return;
+
+        ClearDropTargetHighlight();
+        if (targetRow != null)
+        {
+            _dropHighlightRow = targetRow;
+            targetRow.BorderBrush = System.Windows.Media.Brushes.Gold;
+            targetRow.BorderThickness = new Thickness(0, 2, 0, 2);
+        }
+    }
+
+    private void ClearDropTargetHighlight()
+    {
+        if (_dropHighlightRow != null)
+        {
+            _dropHighlightRow.ClearValue(BorderBrushProperty);
+            _dropHighlightRow.ClearValue(BorderThicknessProperty);
+            _dropHighlightRow = null;
+        }
+    }
+
+    private void RundownGrid_Drop(object sender, DragEventArgs e)
+    {
+        ClearDropTargetHighlight();
+        if (DataContext is not MainWindowViewModel vm) return;
+
+        var targetRow = e.OriginalSource is DependencyObject dep
+            ? FindVisualAncestor<DataGridRow>(dep)
+            : null;
+        int? hoveredSlot = targetRow?.Item is PlaylistItemViewModel targetVm
+            ? vm.PlaylistItems.IndexOf(targetVm) is int idx and >= 0 ? idx : null
+            : null;
+
+        if (e.Data.GetDataPresent(RundownDragFormat) &&
+            e.Data.GetData(RundownDragFormat) is List<PlaylistItemViewModel> draggedItems &&
+            draggedItems.Count > 0)
+        {
+            int targetIdx = hoveredSlot ?? Math.Max(0, vm.PlaylistItems.Count - 1);
+            if (vm.MoveItemsToSlot(draggedItems, targetIdx))
+            {
+                RestoreGridSelection(draggedItems);
+            }
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            _ = vm.ImportFilesAsync(files, hoveredSlot);
+            e.Handled = true;
+        }
+    }
+
+    private void RestoreGridSelection(IReadOnlyList<PlaylistItemViewModel> items)
+    {
+        if (items.Count == 0) return;
+        RundownGrid.SelectedItems.Clear();
+        foreach (var item in items)
+        {
+            RundownGrid.SelectedItems.Add(item);
+        }
+        RundownGrid.SelectedItem = items[0];
+        RundownGrid.ScrollIntoView(items[0]);
+    }
+
+    private void OpenScheduleWindowMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel vm) return;
+        var win = new ScheduleWindow
+        {
+            Owner = this,
+            DataContext = vm
+        };
+        win.ShowDialog();
+    }
+
+    private void ExitMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        Close();
+    }
+
+    private void HelpShortcutsMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        MessageBox.Show(
+            this,
+            "Keyboard Shortcuts:\n\n" +
+            "  F5 / Space   : Play / Pause On-Air\n" +
+            "  F6           : Cue Selected Clip & Hold Frame\n" +
+            "  F7           : Stop Output (Keep Queue)\n" +
+            "  F8               : Next Clip\n" +
+            "  Del              : Remove Selected Clip(s)\n" +
+            "  Right-Click Jump : Cue & Play Row Immediately",
+            "Keyboard Shortcuts - Insta Stream",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+    }
+
+    public Window CreateAboutDialog()
+    {
+        var iconUri = new Uri("pack://application:,,,/InstaStream.UI;component/Assets/instastream.ico", UriKind.Absolute);
+        var logoUri = new Uri("pack://application:,,,/InstaStream.UI;component/Assets/instastream-logo.png", UriKind.Absolute);
+
+        var logoImg = new Image
+        {
+            Source = new System.Windows.Media.Imaging.BitmapImage(logoUri),
+            Width = 72,
+            Height = 72,
+            Margin = new Thickness(0, 2, 16, 0),
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        System.Windows.Media.RenderOptions.SetBitmapScalingMode(logoImg, System.Windows.Media.BitmapScalingMode.HighQuality);
+
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 2) };
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = "Insta Stream",
+            FontSize = 19,
+            FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        var versionBadge = new Border
+        {
+            CornerRadius = new CornerRadius(3),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(7, 2, 7, 2),
+            Margin = new Thickness(10, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        versionBadge.SetResourceReference(Border.BackgroundProperty, "StudioAccentBrush");
+        versionBadge.SetResourceReference(Border.BorderBrushProperty, "StudioClockBorderBrush");
+        versionBadge.Child = new TextBlock
+        {
+            Text = "Version 1.0",
+            FontSize = 10.5,
+            FontWeight = FontWeights.Bold,
+            Foreground = System.Windows.Media.Brushes.White
+        };
+        titleRow.Children.Add(versionBadge);
+
+        var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        infoStack.Children.Add(titleRow);
+
+        var subText = new TextBlock
+        {
+            Text = "Broadcast Playout & Live NDI Automation Console",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 2, 0, 8)
+        };
+        subText.SetResourceReference(ForegroundProperty, "StudioAccentHoverBrush");
+        infoStack.Children.Add(subText);
+
+        var bodyText = new TextBlock
+        {
+            Text = "24/7 automated playlist playout, live NDI/Capture/RTMP switching, SkiaSharp CG overlays, dual PVW/PGM monitoring, scheduler automation, and LAN Web Remote control.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 11.5
+        };
+        bodyText.SetResourceReference(ForegroundProperty, "StudioTextMutedBrush");
+        infoStack.Children.Add(bodyText);
+
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(logoImg, 0);
+        Grid.SetColumn(infoStack, 1);
+        headerGrid.Children.Add(logoImg);
+        headerGrid.Children.Add(infoStack);
+
+        var creditsPanel = new StackPanel();
+        var madeWithText = new TextBlock
+        {
+            Text = "Made with love by Rawaz",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        madeWithText.SetResourceReference(ForegroundProperty, "StudioTextPrimaryBrush");
+        creditsPanel.Children.Add(madeWithText);
+
+        var emailLink = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("rawazaziz8@gmail.com"))
+        {
+            NavigateUri = new Uri("mailto:rawazaziz8@gmail.com"),
+            ToolTip = "Click to open email client (rawazaziz8@gmail.com)"
+        };
+        emailLink.SetResourceReference(System.Windows.Documents.Hyperlink.ForegroundProperty, "StudioAccentHoverBrush");
+        emailLink.RequestNavigate += (_, navArgs) =>
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(navArgs.Uri.AbsoluteUri) { UseShellExecute = true });
+            }
+            catch
+            {
+                try { Clipboard.SetText("rawazaziz8@gmail.com"); } catch { }
+            }
+            navArgs.Handled = true;
+        };
+
+        var contactText = new TextBlock { FontSize = 11.5 };
+        contactText.SetResourceReference(ForegroundProperty, "StudioTextMutedBrush");
+        contactText.Inlines.Add(new System.Windows.Documents.Run("Contact: "));
+        contactText.Inlines.Add(emailLink);
+        creditsPanel.Children.Add(contactText);
+
+        var creditsCard = new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(3),
+            Padding = new Thickness(12, 10, 12, 10),
+            Margin = new Thickness(0, 14, 0, 0),
+            Child = creditsPanel
+        };
+        creditsCard.SetResourceReference(Border.BackgroundProperty, "StudioCardBrush");
+        creditsCard.SetResourceReference(Border.BorderBrushProperty, "StudioBorderBrush");
+
+        var okBtn = new Button
+        {
+            Content = "CLOSE",
+            IsDefault = true,
+            IsCancel = true,
+            Width = 90,
+            Padding = new Thickness(8, 5, 8, 5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 14, 0, 0)
+        };
+        okBtn.Style = FindResource("StudioPrimaryButton") as Style;
+
+        var layout = new StackPanel { Margin = new Thickness(18) };
+        layout.Children.Add(headerGrid);
+        layout.Children.Add(creditsCard);
+        layout.Children.Add(okBtn);
+
+        var aboutWin = new Window
+        {
+            Title = "About Insta Stream - Version 1.0",
+            Icon = System.Windows.Media.Imaging.BitmapFrame.Create(iconUri),
+            Width = 500,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Content = layout
+        };
+        aboutWin.SetResourceReference(BackgroundProperty, "StudioCanvasBrush");
+        aboutWin.SetResourceReference(ForegroundProperty, "StudioTextPrimaryBrush");
+        okBtn.Click += (_, _) => aboutWin.Close();
+        return aboutWin;
+    }
+
+    private void HelpAboutMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        var aboutWin = CreateAboutDialog();
+        aboutWin.Owner = this;
+        aboutWin.ShowDialog();
+    }
+
+    private void MoveToPositionMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel vm || vm.PlaylistItems.Count < 2) return;
+        var selected = RundownGrid.SelectedItems.OfType<PlaylistItemViewModel>().ToList();
+        if (selected.Count == 0 && vm.SelectedItem != null)
+        {
+            selected.Add(vm.SelectedItem);
+        }
+        if (selected.Count == 0) return;
+
+        int currentSlot = selected[0].DisplayNumber;
+        int? targetSlot = ShowMoveToPositionPrompt(currentSlot, vm.PlaylistItems.Count);
+        if (targetSlot.HasValue && vm.MoveItemsToSlot(selected, targetSlot.Value - 1))
+        {
+            RestoreGridSelection(selected);
+        }
+    }
+
+    private int? ShowMoveToPositionPrompt(int currentSlot, int maxSlot)
+    {
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = "Move Clip to Slot",
+            Width = 280,
+            Height = 148,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(18, 22, 29)),
+            Foreground = System.Windows.Media.Brushes.White
+        };
+
+        var root = new StackPanel { Margin = new Thickness(14) };
+        root.Children.Add(new TextBlock
+        {
+            Text = $"Move from #{currentSlot} to position (1 - {maxSlot}):",
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 8),
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(210, 218, 230))
+        });
+
+        var box = new TextBox
+        {
+            Text = currentSlot.ToString(),
+            Padding = new Thickness(6, 4, 6, 4),
+            FontSize = 13
+        };
+        box.SelectAll();
+        root.Children.Add(box);
+
+        int? resultSlot = null;
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var okBtn = new Button { Content = "Move", Width = 72, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        okBtn.Click += (_, _) =>
+        {
+            if (int.TryParse(box.Text.Trim(), out int parsed) && parsed >= 1)
+            {
+                resultSlot = Math.Clamp(parsed, 1, maxSlot);
+                dialog.DialogResult = true;
+            }
+        };
+        var cancelBtn = new Button { Content = "Cancel", Width = 72, IsCancel = true };
+        buttons.Children.Add(okBtn);
+        buttons.Children.Add(cancelBtn);
+        root.Children.Add(buttons);
+
+        dialog.Content = root;
+        dialog.Loaded += (_, _) =>
+        {
+            box.Focus();
+            box.SelectAll();
+        };
+
+        return dialog.ShowDialog() == true ? resultSlot : null;
+    }
+
+    private void RundownGrid_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is DataGrid grid && e.OriginalSource is DependencyObject dep)
+        {
+            var row = FindVisualAncestor<DataGridRow>(dep);
+            if (row?.Item is PlaylistItemViewModel rowVm && !row.IsSelected)
+            {
+                // Preserve multi-selection when right-clicking inside selected range; select single row only if unselected
+                grid.SelectedItems.Clear();
+                row.IsSelected = true;
+                grid.SelectedItem = rowVm;
+                if (DataContext is MainWindowViewModel vm)
+                {
+                    vm.SelectedItem = rowVm;
+                    vm.SetSelectedItems(new[] { rowVm });
+                }
+            }
+        }
+    }
+
+    private void RundownGrid_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel vm) return;
+        RundownContextMenu.DataContext = vm;
+
+        var selectedItems = RundownGrid.SelectedItems.OfType<PlaylistItemViewModel>().ToList();
+        vm.SetSelectedItems(selectedItems);
+
+        if (selectedItems.Count == 0 && vm.SelectedItem != null)
+        {
+            selectedItems.Add(vm.SelectedItem);
+        }
+
+        if (selectedItems.Count == 0)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        int count = selectedItems.Count;
+        bool single = count == 1;
+        if (single && !ReferenceEquals(vm.SelectedItem, selectedItems[0]))
+        {
+            vm.SelectedItem = selectedItems[0];
+        }
+
+        JumpMenuItem.IsEnabled = single;
+        SendToPvwMenuItem.IsEnabled = single;
+        TrimClipMenuItem.IsEnabled = single;
+        MoveToPositionMenuItem.IsEnabled = vm.PlaylistItems.Count > 1;
+        MoveToPositionMenuItem.Header = single ? "Move to Position #..." : $"Move {count} Clips to Position #...";
+
+        ResetTrimMenuItem.Header = single ? "Reset / Clear Trim" : $"Reset / Clear Trim ({count} clips)";
+        BrowseCgMenuItem.Header = single
+            ? "Browse & Add CG File (MOV, MP4, PNG...)..."
+            : $"Browse & Add CG File ({count} clips)...";
+        OptionsCgMenuItem.Header = single
+            ? "CG Options / Saved Presets..."
+            : $"CG Options / Presets ({count} clips)...";
+        ClearCgMenuItem.Header = single ? "Clear Clip CG" : $"Clear Clip CG ({count} clips)";
+        ClearCgMenuItem.IsEnabled = selectedItems.Any(i => i.CgTemplateId.HasValue);
+        RemoveClipsMenuItem.Header = single ? "Remove from Rundown" : $"Remove {count} Selected Clips";
+
+        // Rebuild dynamic "Attach CG Preset" submenu
+        AttachPresetMenuItem.Items.Clear();
+        if (vm.CgPresets.Count == 0)
+        {
+            AttachPresetMenuItem.Items.Add(new MenuItem
+            {
+                Header = "(No saved presets - use 'Browse & Add CG...')",
+                IsEnabled = false
+            });
+        }
+        else
+        {
+            foreach (var preset in vm.CgPresets)
+            {
+                var p = preset;
+                var mi = new MenuItem
+                {
+                    Header = p.Name,
+                    IsCheckable = true,
+                    IsChecked = selectedItems.All(i => i.CgTemplateId == p.Id)
+                };
+                mi.Click += (_, _) => vm.AssignPresetToSelectedClip(p);
+                AttachPresetMenuItem.Items.Add(mi);
+            }
+        }
+        AttachPresetMenuItem.Items.Add(new Separator());
+        var clearCgItem = new MenuItem
+        {
+            Header = single ? "Clear Clip CG" : $"Clear Clip CG ({count} clips)",
+            IsEnabled = selectedItems.Any(i => i.CgTemplateId.HasValue)
+        };
+        clearCgItem.Click += (_, _) => vm.AssignPresetToSelectedClip(null);
+        AttachPresetMenuItem.Items.Add(clearCgItem);
+
+        // Rebuild dynamic "Transition" submenu
+        TransitionMenuItem.Items.Clear();
+        foreach (var tr in vm.AvailableTransitions)
+        {
+            var t = tr;
+            var mi = new MenuItem
+            {
+                Header = t.ToString(),
+                IsCheckable = true,
+                IsChecked = selectedItems.All(i => i.Transition == t)
+            };
+            mi.Click += (_, _) => vm.SetSelectedClipTransition(t);
+            TransitionMenuItem.Items.Add(mi);
+        }
+
+        // Rebuild dynamic "Audio Track" submenu
+        AudioTrackMenuItem.Items.Clear();
+        foreach (var track in vm.AvailableAudioTracks)
+        {
+            var trk = track;
+            var mi = new MenuItem
+            {
+                Header = trk.ToString(),
+                IsCheckable = true,
+                IsChecked = selectedItems.All(i => i.MediaItem.AudioTrack == trk)
+            };
+            mi.Click += (_, _) => vm.SetSelectedClipAudioTrack(trk);
+            AudioTrackMenuItem.Items.Add(mi);
+        }
+    }
+
+    protected override void OnDragOver(DragEventArgs e)
+    {
+        base.OnDragOver(e);
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    protected override void OnDrop(DragEventArgs e)
+    {
+        base.OnDrop(e);
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) &&
+            e.Data.GetData(DataFormats.FileDrop) is string[] files &&
+            DataContext is MainWindowViewModel vm)
+        {
+            _ = vm.ImportFilesAsync(files);
+        }
+        e.Handled = true;
+    }
+}

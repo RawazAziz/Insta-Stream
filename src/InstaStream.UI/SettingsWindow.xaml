@@ -1,0 +1,142 @@
+<Window x:Class="InstaStream.UI.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Channel, NDI, Display &amp; Security Settings"
+        Icon="pack://application:,,,/InstaStream.UI;component/Assets/instastream.ico"
+        Width="640" Height="680" MaxHeight="780"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="CanResizeWithGrip"
+        Background="{DynamicResource StudioCanvasBrush}"
+        Foreground="{DynamicResource StudioTextPrimaryBrush}">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <!-- Output & NDI Section -->
+                <TextBlock Text="CHANNEL &amp; NDI OUTPUT" FontSize="11.5" FontWeight="Bold" Foreground="#7AB8F5" Margin="0,0,0,6"/>
+                <Border Background="{DynamicResource StudioCardBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" CornerRadius="2" Padding="12" Margin="0,0,0,14" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock Text="Channel / NDI Source Name (Shown in vMix)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <TextBox x:Name="ChannelNameBox" Margin="0,4,0,10"/>
+
+                        <TextBlock Text="Console Appearance Theme (Classic Studio, Dark, Blue)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <ComboBox x:Name="ThemeBox" Margin="0,4,0,10" SelectionChanged="ThemeBox_SelectionChanged"/>
+
+                        <TextBlock Text="Output Canvas Video Format (Normalized for vMix / NDI)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <ComboBox x:Name="VideoModeBox" Margin="0,4,0,10"/>
+
+                        <TextBlock Text="Default Aspect Ratio Fill Mode" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <ComboBox x:Name="AspectRatioBox" Margin="0,4,0,10"/>
+
+                        <TextBlock Text="Target Fullscreen Monitor (2nd Screen Output)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <ComboBox x:Name="MonitorsBox" DisplayMemberPath="DisplayLabel" Margin="0,4,0,10"/>
+
+                        <TextBlock Text="Media Library / Watch Folder Path" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <Grid Margin="0,4,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" x:Name="WatchFolderBox"/>
+                            <Button Grid.Column="1" Style="{StaticResource StudioButton}" Content="BROWSE" Click="BrowseWatchFolder_Click" Padding="10,4" Margin="6,0,0,0"/>
+                        </Grid>
+
+                        <CheckBox x:Name="ResumeAfterCrashCheck" Content="Auto-Resume On-Air Rundown &amp; Position After Crash / Power Loss" Margin="0,0,0,8"/>
+
+                        <TextBlock Text="SDI / DeckLink Hardware: Simulated Only (No verified hardware COM driver)" Foreground="#6C7585" FontSize="10.5" FontStyle="Italic"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Stream Credentials Section -->
+                <TextBlock Text="STREAMING CREDENTIALS (DPAPI ENCRYPTED)" FontSize="11.5" FontWeight="Bold" Foreground="#7AB8F5" Margin="0,0,0,6"/>
+                <Border Background="{DynamicResource StudioCardBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" CornerRadius="2" Padding="12" Margin="0,0,0,14" BorderThickness="1">
+                    <StackPanel>
+                        <TextBlock Text="RTMP / SRT Destination URL" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <TextBox x:Name="StreamingUrlBox" Margin="0,4,0,10"/>
+
+                        <TextBlock Text="Stream Key (Stored encrypted via Windows DPAPI)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <PasswordBox x:Name="StreamKeyBox" Margin="0,4,0,6"/>
+                        <TextBlock x:Name="StreamKeyStatusText" Text="" Foreground="#6BE39A" FontSize="10.5"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Web Remote API Section -->
+                <TextBlock Text="WEB OPERATOR REMOTE CONSOLE" FontSize="11.5" FontWeight="Bold" Foreground="#7AB8F5" Margin="0,0,0,6"/>
+                <Border Background="{DynamicResource StudioCardBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" CornerRadius="2" Padding="12" Margin="0,0,0,14" BorderThickness="1">
+                    <StackPanel>
+                        <CheckBox x:Name="EnableWebRemoteCheck" Content="Host Built-in Web Remote Console on LAN" Margin="0,0,0,10"/>
+
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="90"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="HTTP Port:" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource StudioTextMutedBrush}"/>
+                            <TextBox Grid.Column="1" x:Name="WebPortBox"/>
+                            <TextBlock Grid.Column="2" x:Name="WebUrlText" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="#7AB8F5" FontFamily="Consolas" FontSize="11"/>
+                        </Grid>
+
+                        <TextBlock Text="Remote X-Api-Key (Required by Web Console / REST calls)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <Grid Margin="0,4,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" x:Name="ApiKeyBox" IsReadOnly="True" Foreground="#98D8AA" FontFamily="Consolas"/>
+                            <Button Grid.Column="1" Style="{StaticResource StudioButton}" Content="COPY KEY" Click="CopyApiKey_Click" Padding="10,4" Margin="6,0,0,0"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Operator Role & Safety PIN Lock -->
+                <TextBlock Text="OPERATOR ROLE &amp; PIN SAFETY LOCK" FontSize="11.5" FontWeight="Bold" Foreground="#7AB8F5" Margin="0,0,0,6"/>
+                <Border Background="{DynamicResource StudioCardBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" CornerRadius="2" Padding="12" Margin="0,0,0,14" BorderThickness="1">
+                    <StackPanel>
+                        <CheckBox x:Name="LockControlsCheck" Content="Lock Broadcast Queue &amp; Destructive Controls on Startup" Margin="0,0,0,8"/>
+                        <TextBlock Text="Operator Unlock PIN (Leave blank to keep existing PIN)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
+                        <Grid Margin="0,4,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <PasswordBox Grid.Column="0" x:Name="OperatorPinBox" PasswordChanged="OperatorPinBox_PasswordChanged"/>
+                            <Button Grid.Column="1" Style="{StaticResource StudioButton}" Content="CLEAR PIN" Click="ClearOperatorPin_Click" Padding="10,4" Margin="6,0,0,0"/>
+                        </Grid>
+                        <TextBlock x:Name="OperatorPinStatusText" Text="" Foreground="#6BE39A" FontSize="10.5"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Broadcast Keyboard Hotkey Remapper -->
+                <TextBlock Text="KEYBOARD HOTKEYS (SELECT ROW + PRESS NEW KEY)" FontSize="11.5" FontWeight="Bold" Foreground="#7AB8F5" Margin="0,0,0,6"/>
+                <Border Background="{DynamicResource StudioCardBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" CornerRadius="2" Padding="12" Margin="0,0,0,10" BorderThickness="1">
+                    <StackPanel>
+                        <ListView x:Name="HotkeysListView" Height="155" Background="{DynamicResource StudioInputBrush}" Foreground="{DynamicResource StudioTextPrimaryBrush}" BorderBrush="{DynamicResource StudioBorderBrush}"
+                                  PreviewKeyDown="HotkeysListView_PreviewKeyDown" Margin="0,0,0,8">
+                            <ListView.View>
+                                <GridView>
+                                    <GridViewColumn Header="Action" Width="210" DisplayMemberBinding="{Binding Action}"/>
+                                    <GridViewColumn Header="Assigned Key Combo" Width="320" DisplayMemberBinding="{Binding GestureText}"/>
+                                </GridView>
+                            </ListView.View>
+                        </ListView>
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="Click an action row above, then press any key (e.g. F9 or Ctrl+P)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="10.5" VerticalAlignment="Center"/>
+                            <Button DockPanel.Dock="Right" Style="{StaticResource StudioButton}" Content="RESET DEFAULTS" Click="ResetHotkeys_Click" Padding="10,4"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Dialog Buttons -->
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Style="{StaticResource StudioButton}" Content="CANCEL" Click="Cancel_Click" Width="90" Padding="8,6" Margin="0,0,8,0"/>
+            <Button Style="{StaticResource StudioPrimaryButton}" Content="SAVE &amp; APPLY" Click="Save_Click" Width="125" Padding="8,6"/>
+        </StackPanel>
+    </Grid>
+</Window>

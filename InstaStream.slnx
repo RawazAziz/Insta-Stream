@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/InstaStream.Core/InstaStream.Core.csproj" />
+    <Project Path="src/InstaStream.Data/InstaStream.Data.csproj" />
+    <Project Path="src/InstaStream.Engine/InstaStream.Engine.csproj" />
+    <Project Path="src/InstaStream.UI/InstaStream.UI.csproj" />
+    <Project Path="src/InstaStream.Web/InstaStream.Web.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,82 @@
+<Window x:Class="InstaStream.UI.AddLiveInputWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Add Live Input / NDI Receiver / Stream Source"
+        Icon="pack://application:,,,/InstaStream.UI;component/Assets/instastream.ico"
+        Width="540" Height="520"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="{DynamicResource StudioCanvasBrush}"
+        Foreground="{DynamicResource StudioTextPrimaryBrush}">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TabControl Grid.Row="0" x:Name="SourceTabs" Background="{DynamicResource StudioPanelBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1">
+            <!-- 1. Live NDI Network Source -->
+            <TabItem Header="NDI NETWORK INPUT" Style="{StaticResource StudioTabItem}">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                        <TextBlock DockPanel.Dock="Left" Text="DISCOVERED LAN NDI SOURCES" Foreground="#7AB8F5" FontWeight="Bold" FontSize="10.5" VerticalAlignment="Center"/>
+                        <Button DockPanel.Dock="Right" x:Name="ScanNdiBtn" Style="{StaticResource StudioPrimaryButton}" Content="SCAN LAN NDI" Click="ScanNdi_Click" Padding="10,4"/>
+                    </DockPanel>
+                    <ListBox Grid.Row="1" x:Name="NdiSourcesList" Background="{DynamicResource StudioInputBrush}" Foreground="{DynamicResource StudioTextPrimaryBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" Margin="0,0,0,8"/>
+                    <StackPanel Grid.Row="2">
+                        <TextBlock Text="Or enter NDI Source Name directly:" Foreground="#8E97A6" FontSize="11"/>
+                        <TextBox x:Name="ManualNdiBox" Margin="0,4,0,0"/>
+                    </StackPanel>
+                </Grid>
+            </TabItem>
+
+            <!-- 2. Local Camera / Capture Card -->
+            <TabItem Header="CAMERA / CAPTURE CARD" Style="{StaticResource StudioTabItem}">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" Margin="0,0,0,8">
+                        <TextBlock DockPanel.Dock="Left" Text="CONNECTED WINDOWS VIDEO CAPTURE DEVICES" Foreground="#7AB8F5" FontWeight="Bold" FontSize="10.5" VerticalAlignment="Center"/>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource StudioButton}" Content="REFRESH" Click="RefreshCameras_Click" Padding="10,4"/>
+                    </DockPanel>
+                    <ListBox Grid.Row="1" x:Name="CamerasList" DisplayMemberPath="DisplayLabel" Background="{DynamicResource StudioInputBrush}" Foreground="{DynamicResource StudioTextPrimaryBrush}" BorderBrush="{DynamicResource StudioBorderBrush}"/>
+                </Grid>
+            </TabItem>
+
+            <!-- 3. RTMP / SRT / HLS / RTSP Network Stream -->
+            <TabItem Header="NETWORK STREAM URL" Style="{StaticResource StudioTabItem}">
+                <StackPanel Margin="12">
+                    <TextBlock Text="Stream URL (rtmp://, srt://, https://.../live.m3u8, rtsp://, udp://)" Foreground="#7AB8F5" FontWeight="Bold" FontSize="10.5" Margin="0,0,0,6"/>
+                    <TextBox x:Name="StreamUrlBox" Text="https://" Margin="0,0,0,10"/>
+
+                    <TextBlock Text="Display Label in Rundown:" Foreground="#9CA5B4" FontSize="11"/>
+                    <TextBox x:Name="StreamLabelBox" Text="Live Remote Feed" Margin="0,4,0,10"/>
+
+                    <TextBlock x:Name="FfmpegStreamStatusText" Text="" Foreground="#98D8AA" FontSize="10.5" TextWrapping="Wrap"/>
+                </StackPanel>
+            </TabItem>
+        </TabControl>
+
+        <!-- Optional Timed Takeover Duration -->
+        <Border Grid.Row="1" Background="{DynamicResource StudioCardBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" CornerRadius="2" Padding="10" Margin="0,10,0,10" BorderThickness="1">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <CheckBox x:Name="TimedLiveCheck" Content="Auto-Advance After (sec):" Margin="0,0,8,0"/>
+                <TextBox x:Name="DurationSecondsBox" Text="300" Width="70" Foreground="#98D8AA" FontFamily="Consolas"/>
+                <TextBlock Text="(Unchecked = Continuous Live until Next / Schedule)" Foreground="#7E8796" FontSize="10.5" VerticalAlignment="Center" Margin="8,0,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Style="{StaticResource StudioButton}" Content="CANCEL" Click="Cancel_Click" Width="90" Padding="8,6" Margin="0,0,8,0"/>
+            <Button Style="{StaticResource StudioPrimaryButton}" Content="+ ADD TO RUNDOWN" Click="Add_Click" Width="175" Padding="8,6"/>
+        </StackPanel>
+    </Grid>
+</Window>

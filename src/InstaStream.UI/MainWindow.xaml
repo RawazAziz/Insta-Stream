@@ -1,0 +1,816 @@
+<Window x:Class="InstaStream.UI.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:InstaStream.UI"
+        xmlns:controls="clr-namespace:InstaStream.UI.Controls"
+        mc:Ignorable="d"
+        Title="Insta Stream - Broadcast Playout Console"
+        Icon="pack://application:,,,/InstaStream.UI;component/Assets/instastream.ico"
+        Height="860" Width="1460"
+        MinHeight="680" MinWidth="1120"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource StudioCanvasBrush}"
+        Foreground="{DynamicResource StudioTextPrimaryBrush}"
+        AllowDrop="True">
+    <Window.Resources>
+        <local:StateToVisibilityConverter x:Key="StateToVisibilityConverter"/>
+        <local:ThumbnailPathConverter x:Key="ThumbnailPathConverter"/>
+        <BooleanToVisibilityConverter x:Key="BoolToVisConverter"/>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="28"/>
+            <RowDefinition Height="214"/>
+            <RowDefinition Height="54"/>
+            <RowDefinition Height="38"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="26"/>
+        </Grid.RowDefinitions>
+
+        <!-- ==================== ROW 0: TOP MENU BAR (FILE | TOOLS | CG | SCHEDULE | SETTINGS | HELP) + ON AIR + CPU ==================== -->
+        <Border Grid.Row="0" Background="{DynamicResource StudioHeaderBarBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,0,0,1" Padding="6,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Left: Classic Broadcast Menu Bar with App Brand Logo -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="pack://application:,,,/InstaStream.UI;component/Assets/instastream-logo.png"
+                           Width="18" Height="18" Margin="2,0,6,0" VerticalAlignment="Center"
+                           RenderOptions.BitmapScalingMode="HighQuality"
+                           ToolTip="Insta Stream Broadcast Playout Console"/>
+                    <Menu Style="{StaticResource StudioTopMenuBar}">
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="File">
+                        <MenuItem Header="Add Video / Media..." Command="{Binding AddMediaCommand}" InputGestureText="Ctrl+O"/>
+                        <MenuItem Header="Add Live / Stream Input..." Command="{Binding AddLiveSourceCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="Save Playlist" Command="{Binding SavePlaylistCommand}" InputGestureText="Ctrl+S"/>
+                        <MenuItem Header="Save XML Playlist..." Command="{Binding ExportXmlCommand}"/>
+                        <MenuItem Header="Import List (XML / PLY / M3U)..." Command="{Binding ImportXmlCommand}"/>
+                        <MenuItem Header="Import M3U Playlist..." Command="{Binding ImportM3uCommand}"/>
+                        <MenuItem Header="Export M3U Playlist..." Command="{Binding ExportM3uCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="Clear Playlist" Command="{Binding ClearPlaylistCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="Exit" Click="ExitMenuItem_Click"/>
+                    </MenuItem>
+
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Tools">
+                        <MenuItem Header="Channel &amp; Theme Settings..." Command="{Binding OpenSettingsCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="NDI Network Output" IsCheckable="True" Command="{Binding ToggleNdiCommand}" IsChecked="{Binding IsNdiEnabled, Mode=OneWay}"/>
+                        <MenuItem Header="Full Screen Output" IsCheckable="True" IsChecked="{Binding IsFullscreenOutputActive, Mode=TwoWay}"/>
+                        <MenuItem Header="Operator Safety Lock" IsCheckable="True" Command="{Binding ToggleOperatorLockCommand}" IsChecked="{Binding IsOperatorLocked, Mode=OneWay}"/>
+                        <Separator/>
+                        <MenuItem Header="Scan Watch Folder" Command="{Binding ScanLibraryCommand}"/>
+                        <MenuItem Header="Browse Watch Folder..." Command="{Binding BrowseWatchFolderCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="Export As-Run Log (CSV)..." Command="{Binding ExportLogsCsvCommand}"/>
+                        <MenuItem Header="Export As-Run Log (PDF)..." Command="{Binding ExportLogsPdfCommand}"/>
+                    </MenuItem>
+
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="CG">
+                        <MenuItem Header="Browse &amp; Attach CG File to Selected Clip..." Command="{Binding BrowseClipCgFileCommand}"/>
+                        <MenuItem Header="Clip CG Options &amp; Saved Presets..." Command="{Binding EditSelectedClipCgCommand}"/>
+                        <MenuItem Header="Clear Selected Clip CG" Command="{Binding ClearSelectedClipCgCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="Show Channel Logo Bug" IsCheckable="True" IsChecked="{Binding IsLogoEnabled, Mode=TwoWay}"/>
+                        <MenuItem Header="Browse Logo Image..." Command="{Binding BrowseLogoCommand}"/>
+                        <MenuItem Header="Show Wall-Clock Overlay" IsCheckable="True" IsChecked="{Binding IsClockOverlayEnabled, Mode=TwoWay}"/>
+                        <MenuItem Header="Show Lower-Third Banner" IsCheckable="True" IsChecked="{Binding IsLowerThirdEnabled, Mode=TwoWay}"/>
+                        <MenuItem Header="Show Scrolling Ticker" IsCheckable="True" IsChecked="{Binding IsTickerEnabled, Mode=TwoWay}"/>
+                        <MenuItem Header="Show Subtitles (.srt)" IsCheckable="True" IsChecked="{Binding IsSubtitlesEnabled, Mode=TwoWay}"/>
+                        <MenuItem Header="Browse Subtitle (.srt)..." Command="{Binding BrowseSubtitleCommand}"/>
+                        <Separator/>
+                        <MenuItem Header="Clear All Active CG Overlays" Command="{Binding ClearCgCommand}"/>
+                    </MenuItem>
+
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Schedule">
+                        <MenuItem Header="Automation Scheduler..." Click="OpenScheduleWindowMenuItem_Click"/>
+                        <MenuItem Header="Check Schedule Conflicts" Command="{Binding CheckScheduleConflictsCommand}"/>
+                    </MenuItem>
+
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Settings" Command="{Binding OpenSettingsCommand}"/>
+
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Help">
+                        <MenuItem Header="Keyboard Shortcuts" Click="HelpShortcutsMenuItem_Click"/>
+                        <MenuItem Header="About Insta Stream" Click="HelpAboutMenuItem_Click"/>
+                    </MenuItem>
+                </Menu>
+                </StackPanel>
+
+                <!-- Center: Clean ON AIR / PAUSED / STANDBY Status Indicator -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock Text="ON AIR" Foreground="#EBE04D" FontSize="12.5" FontWeight="Bold" VerticalAlignment="Center"
+                               Visibility="{Binding PlaybackState, Converter={StaticResource StateToVisibilityConverter}, ConverterParameter=Playing}"/>
+                    <TextBlock Text="PAUSED" Foreground="#F5A623" FontSize="12" FontWeight="Bold" VerticalAlignment="Center"
+                               Visibility="{Binding PlaybackState, Converter={StaticResource StateToVisibilityConverter}, ConverterParameter=Paused}"/>
+                    <TextBlock Text="STANDBY" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"
+                               Visibility="{Binding PlaybackState, Converter={StaticResource StateToVisibilityConverter}, ConverterParameter=Stopped}"/>
+                </StackPanel>
+
+                <!-- Right: Compact NDI Tally + Lock + CPU Telemetry -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Command="{Binding ToggleNdiCommand}" Margin="0,0,6,0" Cursor="Hand" FocusVisualStyle="{x:Null}"
+                            ToolTip="{Binding NdiStatusLabel}">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Background" Value="{DynamicResource StudioButtonBgBrush}"/>
+                                <Setter Property="BorderBrush" Value="{DynamicResource StudioButtonBorderBrush}"/>
+                                <Setter Property="BorderThickness" Value="1"/>
+                                <Setter Property="Padding" Value="6,1"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="2" Padding="{TemplateBinding Padding}">
+                                                <ContentPresenter/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsNdiEnabled}" Value="True">
+                                        <Setter Property="Background" Value="#255436"/>
+                                        <Setter Property="BorderBrush" Value="#3C9A5E"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse Width="6" Height="6" Margin="0,0,4,0" VerticalAlignment="Center">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="#8E97A6"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsNdiEnabled}" Value="True">
+                                                <Setter Property="Fill" Value="#3EE888"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock Text="NDI" Foreground="White" FontWeight="SemiBold" FontSize="9.5"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button Command="{Binding ToggleOperatorLockCommand}" Margin="0,0,10,0" Padding="5,1" Cursor="Hand" FocusVisualStyle="{x:Null}"
+                            ToolTip="Lock/Unlock destructive controls with Operator PIN">
+                        <Button.Style>
+                            <Style TargetType="Button" BasedOn="{StaticResource StudioButton}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsOperatorLocked}" Value="True">
+                                        <Setter Property="Background" Value="#8E1C1C"/>
+                                        <Setter Property="BorderBrush" Value="#CC3B3B"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                        <Path Width="9" Height="9" Stretch="Uniform" Fill="White" VerticalAlignment="Center">
+                            <Path.Style>
+                                <Style TargetType="Path">
+                                    <Setter Property="Data" Value="{StaticResource IconUnlock}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsOperatorLocked}" Value="True">
+                                            <Setter Property="Data" Value="{StaticResource IconLock}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Path.Style>
+                        </Path>
+                    </Button>
+
+                    <TextBlock Text="{Binding CpuUsageDisplay}" Foreground="{DynamicResource StudioTextPrimaryBrush}"
+                               FontSize="11" VerticalAlignment="Center" Margin="0,0,2,0"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ==================== ROW 1: 5-COLUMN BROADCAST CONSOLE (VU | PGM | HUD & DIGITAL CLOCK | PVW | VU) ==================== -->
+        <Grid Grid.Row="1" Margin="6,6,6,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="52"/>
+                <ColumnDefinition Width="264"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="264"/>
+                <ColumnDefinition Width="52"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- COL 0: LEFT STEREO PGM AUDIO PPM METER -->
+            <Border Grid.Column="0" Background="{DynamicResource StudioMeterBgBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="2" Padding="4" Margin="0,0,5,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" Background="{DynamicResource StudioInputBrush}" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" Width="10" HorizontalAlignment="Center">
+                            <Rectangle VerticalAlignment="Stretch" Margin="1" RenderTransformOrigin="0.5,1">
+                                <Rectangle.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding LeftAudioLevel}"/>
+                                </Rectangle.RenderTransform>
+                                <Rectangle.Fill>
+                                    <LinearGradientBrush StartPoint="0,1" EndPoint="0,0">
+                                        <GradientStop Color="#12A150" Offset="0.0"/>
+                                        <GradientStop Color="#3DC963" Offset="0.68"/>
+                                        <GradientStop Color="#E5B81A" Offset="0.84"/>
+                                        <GradientStop Color="#E03131" Offset="0.97"/>
+                                    </LinearGradientBrush>
+                                </Rectangle.Fill>
+                            </Rectangle>
+                        </Border>
+                        <Grid Grid.Column="1" Margin="2,0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="+10" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Top"/>
+                            <TextBlock Grid.Row="1" Text="0dB" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Top"/>
+                            <TextBlock Grid.Row="2" Text="-20" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Center"/>
+                            <TextBlock Grid.Row="3" Text="-60" Foreground="{DynamicResource StudioTextDimBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Bottom"/>
+                        </Grid>
+                        <Border Grid.Column="2" Background="{DynamicResource StudioInputBrush}" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" Width="10" HorizontalAlignment="Center">
+                            <Rectangle VerticalAlignment="Stretch" Margin="1" RenderTransformOrigin="0.5,1">
+                                <Rectangle.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding RightAudioLevel}"/>
+                                </Rectangle.RenderTransform>
+                                <Rectangle.Fill>
+                                    <LinearGradientBrush StartPoint="0,1" EndPoint="0,0">
+                                        <GradientStop Color="#12A150" Offset="0.0"/>
+                                        <GradientStop Color="#3DC963" Offset="0.68"/>
+                                        <GradientStop Color="#E5B81A" Offset="0.84"/>
+                                        <GradientStop Color="#E03131" Offset="0.97"/>
+                                    </LinearGradientBrush>
+                                </Rectangle.Fill>
+                            </Rectangle>
+                        </Border>
+                    </Grid>
+                    <TextBlock Grid.Row="1" Text="{Binding AudioPeakDbDisplay}" Foreground="#9CC7F0" FontFamily="Consolas" FontSize="8.5"
+                               HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                </Grid>
+            </Border>
+
+            <!-- COL 1: PROGRAM WINDOW (PGM MONITOR) -->
+            <Border Grid.Column="1" Background="{DynamicResource StudioPanelBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="2" Margin="0,0,6,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="24"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="24"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Program Window Title Bar -->
+                    <Border Grid.Row="0" Background="{DynamicResource StudioSubStripBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,0,0,1" Padding="7,0">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="Program Window" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Background="#C92A2A" CornerRadius="2" Padding="5,1" Margin="0,0,5,0"
+                                        Visibility="{Binding PlaybackState, Converter={StaticResource StateToVisibilityConverter}, ConverterParameter=Playing}">
+                                    <TextBlock Text="ON AIR" Foreground="White" FontWeight="Bold" FontSize="9"/>
+                                </Border>
+                                <Border Background="#D98218" CornerRadius="2" Padding="5,1" Margin="0,0,5,0"
+                                        Visibility="{Binding PlaybackState, Converter={StaticResource StateToVisibilityConverter}, ConverterParameter=Paused}">
+                                    <TextBlock Text="CUED" Foreground="White" FontWeight="Bold" FontSize="9"/>
+                                </Border>
+                                <TextBlock Text="{Binding PositionDisplay}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- PGM Live Video Canvas -->
+                    <Grid Grid.Row="1" Background="#050608">
+                        <Image Source="{Binding PreviewBitmap}" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Border Background="#CC050608" Visibility="{Binding IsPreviewPlaceholderVisible, Converter={StaticResource BoolToVisConverter}}">
+                            <TextBlock Text="{Binding PlaceholderMessage}" Foreground="#9CA5B4" FontSize="11" FontWeight="SemiBold"
+                                       TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center" LineHeight="17"/>
+                        </Border>
+                    </Grid>
+
+                    <!-- Program Quick Flags -->
+                    <Border Grid.Row="2" Background="{DynamicResource StudioSubStripBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,1,0,0" Padding="6,0">
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <CheckBox Content="Mute" IsChecked="{Binding IsMuted, Mode=TwoWay}" IsEnabled="{Binding IsAudioSupported}" FontSize="10" Margin="0,0,10,0"/>
+                            <CheckBox Content="LUFS" IsChecked="{Binding IsAutoLoudnessEnabled, Mode=TwoWay}" FontSize="10" Margin="0,0,10,0"/>
+                            <CheckBox Content="Full Screen" IsChecked="{Binding IsFullscreenOutputActive, Mode=TwoWay}" FontSize="10"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- COL 2: WIDE CENTER PLAYOUT STATUS BARS + VIDEO/AUDIO + BIG DIGITAL CLOCK -->
+            <Border Grid.Column="2" Background="{DynamicResource StudioPanelBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="2" Padding="7">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Top Half: Playlist / Playing / Cued Bars -->
+                    <StackPanel Grid.Row="0" Margin="0,0,0,7">
+                        <!-- Playlist Bar: Light track with Olive-Yellow progress fill -->
+                        <Border Background="#F2F4F7" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" CornerRadius="1" Height="24" Margin="0,0,0,3" ClipToBounds="True">
+                            <Grid>
+                                <Border Background="#8A8D00" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" RenderTransformOrigin="0,0.5" Opacity="0.32">
+                                    <Border.RenderTransform>
+                                        <ScaleTransform ScaleX="{Binding PlaylistProgressRatio}"/>
+                                    </Border.RenderTransform>
+                                </Border>
+                                <TextBlock Text="{Binding PlaylistHudText}" Foreground="#6B6D00" FontFamily="Consolas"
+                                           FontSize="12.5" FontWeight="Bold" Margin="8,0" VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- Playing Bar: Vivid Red Broadcast Progress Banner -->
+                        <Border BorderBrush="#751A1A" BorderThickness="1" CornerRadius="1" Height="46" Margin="0,0,0,3" ClipToBounds="True">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="Background" Value="#6D2024"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding PlaybackState}" Value="Playing">
+                                            <Setter Property="Background" Value="#A51B1B"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                            <Grid>
+                                <Border Background="#CC2828" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" RenderTransformOrigin="0,0.5" Opacity="0.6">
+                                    <Border.RenderTransform>
+                                        <ScaleTransform ScaleX="{Binding ClipProgressRatio}"/>
+                                    </Border.RenderTransform>
+                                </Border>
+                                <StackPanel VerticalAlignment="Center" Margin="8,1">
+                                    <TextBlock Text="{Binding PlayingHudTitle}" Foreground="#FFE8E8" FontSize="10.5"
+                                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding PlayingHudCounterAndTime}" Foreground="White" FontFamily="Consolas"
+                                               FontSize="17" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- Cued Bar: Next Item Blue Banner -->
+                        <Border Background="{DynamicResource StudioAccentBrush}" BorderBrush="{DynamicResource StudioAccentHoverBrush}" BorderThickness="1" CornerRadius="1" Height="24">
+                            <TextBlock Text="{Binding CuedHudText}" Foreground="White" FontSize="11.5" FontWeight="SemiBold"
+                                       Margin="8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- Bottom Half: Video/Audio Format Selector + Big Digital Wall Clock -->
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="188"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Video / Audio Selector Box -->
+                        <Border Grid.Column="0" Background="{DynamicResource StudioVideoFormatBgBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="3" Padding="8,6" Margin="0,0,8,0">
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="Video/Audio" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="12.5" FontWeight="SemiBold" Margin="0,0,0,4"/>
+                                <ComboBox ItemsSource="{Binding AvailableVideoModes}"
+                                          SelectedValue="{Binding SelectedOutputVideoMode, Mode=TwoWay}"
+                                          DisplayMemberPath="ShortCode"
+                                          SelectedValuePath="Mode"
+                                          FontFamily="Consolas" FontWeight="SemiBold" FontSize="11"
+                                          Padding="6,3" Margin="0,0,0,5"
+                                          ToolTip="Select Output Canvas Format (Progressive p / Interlaced i)"/>
+                                <Border Background="{DynamicResource StudioInputBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="2" Padding="6,3">
+                                    <TextBlock Text="48000 Hz, 2 Ch, 16-bit" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="10.5" TextTrimming="CharacterEllipsis"/>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Huge Rounded 7-Segment Digital Clock -->
+                        <Border Grid.Column="1" Background="{DynamicResource StudioClockFillBrush}" BorderBrush="{DynamicResource StudioClockBorderBrush}" BorderThickness="1.5" CornerRadius="12" Padding="8,4">
+                            <controls:SevenSegmentClock TimeText="{Binding WallClockDisplay}"/>
+                        </Border>
+                    </Grid>
+                </Grid>
+            </Border>
+
+            <!-- COL 3: INPUT PREVIEW (PVW MONITOR) -->
+            <Border Grid.Column="3" Background="{DynamicResource StudioPanelBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="2" Margin="6,0,0,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="24"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="24"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Input Preview Title + Quick Actions -->
+                    <Border Grid.Row="0" Background="{DynamicResource StudioSubStripBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,0,0,1" Padding="7,0">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="Input Preview" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Style="{StaticResource StudioButton}" Command="{Binding CuePreviewCommand}" Content="CUE" Padding="5,1" FontSize="9" Margin="1,0"/>
+                                <Button Style="{StaticResource StudioButton}" Command="{Binding MarkInPvwCommand}" Content="[ IN" Padding="4,1" FontSize="9" Margin="1,0" ToolTip="Mark In from PVW"/>
+                                <Button Style="{StaticResource StudioButton}" Command="{Binding MarkOutPvwCommand}" Content="OUT ]" Padding="4,1" FontSize="9" Margin="1,0" ToolTip="Mark Out from PVW"/>
+                                <Button Style="{StaticResource StudioTakeButton}" Command="{Binding TakePreviewToProgramCommand}" Content="TAKE" Padding="6,1" FontSize="9" Margin="2,0,0,0" ToolTip="Take PVW to ON AIR"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- PVW Video Canvas -->
+                    <Grid Grid.Row="1" Background="#050608">
+                        <Image Source="{Binding PvwPreviewBitmap}" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding HasPvwClip}" Value="False">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="PREVIEW STANDBY" Foreground="#697585" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- PVW Scrub Bar + Source Name -->
+                    <Border Grid.Row="2" Background="{DynamicResource StudioSubStripBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,1,0,0" Padding="6,0">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="{Binding PvwPositionDisplay}" Foreground="#82E8A8" FontFamily="Consolas"
+                                       FontSize="10" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <TextBlock DockPanel.Dock="Right" Text="{Binding PvwTitleDisplay}" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="9.5"
+                                       MaxWidth="96" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                            <Slider x:Name="PvwSeekSlider"
+                                    Minimum="0"
+                                    Maximum="{Binding PvwDurationSeconds}"
+                                    Value="{Binding PvwPositionSeconds, Mode=TwoWay}"
+                                    IsEnabled="{Binding CanSeekPvw}"
+                                    IsMoveToPointEnabled="True"
+                                    PreviewMouseLeftButtonDown="PvwSeekSlider_PreviewMouseLeftButtonDown"
+                                    PreviewMouseLeftButtonUp="PvwSeekSlider_PreviewMouseLeftButtonUp"
+                                    LostMouseCapture="PvwSeekSlider_LostMouseCapture"
+                                    VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- COL 4: RIGHT AUDIO / MASTER LEVEL METER -->
+            <Border Grid.Column="4" Background="{DynamicResource StudioMeterBgBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" CornerRadius="2" Padding="4" Margin="5,0,0,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" Background="{DynamicResource StudioInputBrush}" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" Width="10" HorizontalAlignment="Center">
+                            <Rectangle VerticalAlignment="Stretch" Margin="1" RenderTransformOrigin="0.5,1">
+                                <Rectangle.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding LeftAudioLevel}"/>
+                                </Rectangle.RenderTransform>
+                                <Rectangle.Fill>
+                                    <LinearGradientBrush StartPoint="0,1" EndPoint="0,0">
+                                        <GradientStop Color="#12A150" Offset="0.0"/>
+                                        <GradientStop Color="#3DC963" Offset="0.68"/>
+                                        <GradientStop Color="#E5B81A" Offset="0.84"/>
+                                        <GradientStop Color="#E03131" Offset="0.97"/>
+                                    </LinearGradientBrush>
+                                </Rectangle.Fill>
+                            </Rectangle>
+                        </Border>
+                        <Grid Grid.Column="1" Margin="2,0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="+10" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Top"/>
+                            <TextBlock Grid.Row="1" Text="0dB" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Top"/>
+                            <TextBlock Grid.Row="2" Text="-20" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Center"/>
+                            <TextBlock Grid.Row="3" Text="-60" Foreground="{DynamicResource StudioTextDimBrush}" FontSize="7" FontFamily="Consolas" VerticalAlignment="Bottom"/>
+                        </Grid>
+                        <Border Grid.Column="2" Background="{DynamicResource StudioInputBrush}" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" Width="10" HorizontalAlignment="Center">
+                            <Rectangle VerticalAlignment="Stretch" Margin="1" RenderTransformOrigin="0.5,1">
+                                <Rectangle.RenderTransform>
+                                    <ScaleTransform ScaleY="{Binding RightAudioLevel}"/>
+                                </Rectangle.RenderTransform>
+                                <Rectangle.Fill>
+                                    <LinearGradientBrush StartPoint="0,1" EndPoint="0,0">
+                                        <GradientStop Color="#12A150" Offset="0.0"/>
+                                        <GradientStop Color="#3DC963" Offset="0.68"/>
+                                        <GradientStop Color="#E5B81A" Offset="0.84"/>
+                                        <GradientStop Color="#E03131" Offset="0.97"/>
+                                    </LinearGradientBrush>
+                                </Rectangle.Fill>
+                            </Rectangle>
+                        </Border>
+                    </Grid>
+                    <TextBlock Grid.Row="1" Text="{Binding VolumePercentDisplay}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontFamily="Consolas" FontSize="8.5"
+                               HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- ==================== ROW 2: FULL-WIDTH SCRUB TIMELINE + PLAYLIST PROGRESS BAR ==================== -->
+        <Border Grid.Row="2" Background="{DynamicResource StudioTimelineStripBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,1,0,1" Padding="10,4">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="24"/>
+                    <RowDefinition Height="20"/>
+                </Grid.RowDefinitions>
+
+                <!-- Line 0: Full-width Active Clip Scrub Slider + Quick Trim & Audio/Trans -->
+                <DockPanel Grid.Row="0">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                        <Border Background="#EAECEF" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" CornerRadius="1" Padding="6,1" Margin="0,0,4,0">
+                            <TextBlock Text="{Binding PositionDisplay}" Foreground="#1E222A" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold"/>
+                        </Border>
+                        <Button Style="{StaticResource StudioButton}" Command="{Binding MarkInCommand}" Content="[ IN" Padding="5,1" FontSize="9.5"/>
+                        <Button Style="{StaticResource StudioButton}" Command="{Binding MarkOutCommand}" Content="OUT ]" Padding="5,1" FontSize="9.5"/>
+                        <Button Style="{StaticResource StudioButton}" Command="{Binding ClearTrimCommand}" Content="CLR" Padding="5,1" FontSize="9.5"/>
+                        <TextBlock Text="{Binding SelectedTrimDisplay}" Foreground="#9CE8BA" FontFamily="Consolas" FontSize="10"
+                                   VerticalAlignment="Center" Margin="6,0" MaxWidth="120" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Text="TRACK" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="9" FontWeight="Bold" VerticalAlignment="Center" Margin="4,0,3,0"/>
+                        <ComboBox ItemsSource="{Binding AvailableAudioTracks}" SelectedItem="{Binding SelectedClipAudioTrack, Mode=TwoWay}"
+                                  Width="64" Padding="4,1" Margin="0,0,6,0" FontSize="10"/>
+                        <TextBlock Text="TRANS" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="9" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,3,0"/>
+                        <ComboBox ItemsSource="{Binding AvailableTransitions}" SelectedItem="{Binding SelectedClipTransition, Mode=TwoWay}"
+                                  Width="72" Padding="4,1" Margin="0,0,6,0" FontSize="10"/>
+                    </StackPanel>
+
+                    <Slider x:Name="SeekSlider"
+                            Minimum="0"
+                            Maximum="{Binding DurationSeconds}"
+                            Value="{Binding PositionSeconds, Mode=TwoWay}"
+                            IsEnabled="{Binding CanSeek}"
+                            IsMoveToPointEnabled="True"
+                            PreviewMouseLeftButtonDown="SeekSlider_PreviewMouseLeftButtonDown"
+                            PreviewMouseLeftButtonUp="SeekSlider_PreviewMouseLeftButtonUp"
+                            LostMouseCapture="SeekSlider_LostMouseCapture"
+                            VerticalAlignment="Center"
+                            ToolTip="Scrub active PGM clip"/>
+                </DockPanel>
+
+                <!-- Line 1: Full-width Playlist Blue Progress Bar + Playlist Elapsed/Total Badge -->
+                <DockPanel Grid.Row="1">
+                    <Border DockPanel.Dock="Right" Background="{DynamicResource StudioAccentBrush}" BorderBrush="{DynamicResource StudioAccentHoverBrush}" BorderThickness="1" CornerRadius="1" Padding="8,0" Margin="10,0,0,0" MinWidth="136">
+                        <TextBlock Text="{Binding PlaylistElapsedTotalBadge}" Foreground="White" FontFamily="Consolas" FontSize="10.5"
+                                   FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <Border Background="#E2E6EC" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" CornerRadius="1" Height="10" VerticalAlignment="Center" ClipToBounds="True">
+                        <Border Background="{DynamicResource StudioAccentBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" RenderTransformOrigin="0,0.5">
+                            <Border.RenderTransform>
+                                <ScaleTransform ScaleX="{Binding PlaylistProgressRatio}"/>
+                            </Border.RenderTransform>
+                        </Border>
+                    </Border>
+                </DockPanel>
+            </Grid>
+        </Border>
+
+        <!-- ==================== ROW 3: QUEUE ACTIONS (LEFT) + TRANSPORT (CENTER) + PLAYLIST END TIME & REORDER (RIGHT) ==================== -->
+        <Border Grid.Row="3" Background="{DynamicResource StudioToolbarStripBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,0,0,1" Padding="8,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Left: Media & Rundown Actions -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding AddMediaCommand}" Content="Add Video" Padding="8,4" FontSize="10.5"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding AddLiveSourceCommand}" Content="Add Live" Padding="8,4" FontSize="10.5" ToolTip="Add NDI input, camera capture card, or RTMP/SRT/HLS stream"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding CuePreviewCommand}" Content="To PVW" Padding="8,4" FontSize="10.5"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding RemoveMediaCommand}" Content="Delete" Padding="8,4" FontSize="10.5" ToolTip="Remove selected clip(s) (Del)"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding ClearPlaylistCommand}" Content="Clear All" Padding="8,4" FontSize="10.5"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding SavePlaylistCommand}" Content="Save" Padding="10,4" FontSize="10.5" ToolTip="Save active playlist to database (Ctrl+S)"/>
+                </StackPanel>
+
+                <!-- Center: Primary Broadcast Transport Buttons -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <Button Style="{StaticResource StudioPrimaryButton}" Command="{Binding PlayCommand}" Content="Play" Width="58" Padding="6,5" FontSize="11" FontWeight="Bold" ToolTip="Play / Resume On-Air (F5 / Space)"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding CueHoldSelectedCommand}" Content="Cue" Width="48" Padding="6,5" FontSize="11" ToolTip="Cue selected clip on PGM &amp; hold Frame 0 (F6)"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding NextCommand}" Content="Next" Width="54" Padding="6,5" FontSize="11" ToolTip="Advance to Next Clip (F8)"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding PauseCommand}" Content="Pause" Width="56" Padding="6,5" FontSize="11" ToolTip="Pause On-Air (Space)"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding StopCommand}" Content="Stop" Width="54" Padding="6,5" FontSize="11" ToolTip="Stop Output &amp; Preserve Queue (F7)"/>
+                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding LoopPlaylist, Mode=TwoWay}" Content="Loop" Padding="7,4" FontSize="10"/>
+                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding AutoPlayNext, Mode=TwoWay}" Content="Auto" Padding="7,4" FontSize="10"/>
+                </StackPanel>
+
+                <!-- Right: Playlist End Time + Move Up / Down -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
+                    <TextBlock Text="{Binding SelectedCountBadge}" Foreground="#FFE066" FontFamily="Consolas"
+                               FontSize="10" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBlock Text="{Binding PlaylistEndTimeHudText}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="13.5" FontWeight="SemiBold"
+                               VerticalAlignment="Center" Margin="0,0,12,0"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding MoveUpCommand}" Padding="8,5" ToolTip="Move selected up">
+                        <Path Data="{StaticResource IconUp}" Fill="{DynamicResource StudioTextPrimaryBrush}" Stretch="Uniform" Width="9" Height="8"/>
+                    </Button>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding MoveDownCommand}" Padding="8,5" ToolTip="Move selected down">
+                        <Path Data="{StaticResource IconDown}" Fill="{DynamicResource StudioTextPrimaryBrush}" Stretch="Uniform" Width="9" Height="8"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ==================== ROW 4: FULL-WIDTH COLOR-CODED RUNDOWN DATAGRID ==================== -->
+        <DataGrid Grid.Row="4" x:Name="RundownGrid"
+                  ItemsSource="{Binding PlaylistItems}"
+                  SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
+                  SelectionMode="Extended"
+                  CanUserSortColumns="False"
+                  CanUserReorderColumns="False"
+                  EnableRowVirtualization="True"
+                  VirtualizingPanel.IsVirtualizing="True"
+                  VirtualizingPanel.VirtualizationMode="Recycling"
+                  AllowDrop="True"
+                  SelectionChanged="RundownGrid_SelectionChanged"
+                  PreviewMouseLeftButtonDown="RundownGrid_PreviewMouseLeftButtonDown"
+                  PreviewMouseLeftButtonUp="RundownGrid_PreviewMouseLeftButtonUp"
+                  PreviewMouseMove="RundownGrid_PreviewMouseMove"
+                  DragOver="RundownGrid_DragOver"
+                  DragLeave="RundownGrid_DragLeave"
+                  Drop="RundownGrid_Drop"
+                  PreviewMouseRightButtonDown="RundownGrid_PreviewMouseRightButtonDown"
+                  ContextMenuOpening="RundownGrid_ContextMenuOpening">
+            <DataGrid.ContextMenu>
+                <ContextMenu x:Name="RundownContextMenu">
+                    <MenuItem x:Name="JumpMenuItem" Header="Jump" Command="{Binding CueSelectedCommand}" FontWeight="SemiBold"/>
+                    <MenuItem x:Name="SendToPvwMenuItem" Header="Send to Preview (PVW)" Command="{Binding CuePreviewCommand}"/>
+                    <MenuItem x:Name="InsertBelowMenuItem" Header="Insert Media Below This Row..." Command="{Binding AddMediaCommand}"/>
+                    <Separator/>
+                    <MenuItem x:Name="TrimClipMenuItem" Header="Trim Video (In / Out Editor)..." Command="{Binding EditSelectedClipTrimCommand}" FontWeight="SemiBold"/>
+                    <MenuItem x:Name="ResetTrimMenuItem" Header="Reset / Clear Trim" Command="{Binding ClearTrimCommand}"/>
+                    <Separator/>
+                    <MenuItem x:Name="BrowseCgMenuItem" Header="Browse &amp; Add CG File (MOV, MP4, PNG...)..." Command="{Binding BrowseClipCgFileCommand}" FontWeight="SemiBold"/>
+                    <MenuItem x:Name="OptionsCgMenuItem" Header="CG Options / Saved Presets..." Command="{Binding EditSelectedClipCgCommand}"/>
+                    <MenuItem x:Name="AttachPresetMenuItem" Header="Select Saved CG Preset"/>
+                    <MenuItem x:Name="ClearCgMenuItem" Header="Clear Clip CG" Command="{Binding ClearSelectedClipCgCommand}"/>
+                    <Separator/>
+                    <MenuItem x:Name="TransitionMenuItem" Header="Transition"/>
+                    <MenuItem x:Name="AudioTrackMenuItem" Header="Audio Track"/>
+                    <Separator/>
+                    <MenuItem x:Name="MoveUpMenuItem" Header="Move Up" Command="{Binding MoveUpCommand}"/>
+                    <MenuItem x:Name="MoveDownMenuItem" Header="Move Down" Command="{Binding MoveDownCommand}"/>
+                    <MenuItem x:Name="MoveToPositionMenuItem" Header="Move to Position #..." Click="MoveToPositionMenuItem_Click"/>
+                    <MenuItem x:Name="RemoveClipsMenuItem" Header="Remove from Rundown" Command="{Binding RemoveMediaCommand}"/>
+                </ContextMenu>
+            </DataGrid.ContextMenu>
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="No." Binding="{Binding DisplayNumber}" Width="40" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Start Time" Binding="{Binding PredictedStartDisplay}" Width="76" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="End Time" Binding="{Binding PredictedEndDisplay}" Width="72" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="File / Command" Binding="{Binding MediaItem.Name}" Width="*" MinWidth="180" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Trim" Binding="{Binding TrimSummary}" Width="74" FontFamily="Segoe UI" FontSize="10.5">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Duration" Binding="{Binding DurationFormatted}" Width="70" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Audio" Binding="{Binding MediaItem.AudioTrack}" Width="56" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Trans" Binding="{Binding Transition}" Width="56" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="CG" Binding="{Binding CgTemplateName}" Width="78" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Media" Binding="{Binding MediaSummary}" Width="265" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                            <Setter Property="ToolTip" Value="{Binding MediaSummary}"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+
+                <DataGridTextColumn Header="Path" Binding="{Binding FilePathDisplay}" Width="230" FontFamily="Segoe UI" FontSize="11">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Foreground" Value="White"/>
+                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                            <Setter Property="ToolTip" Value="{Binding FilePathDisplay}"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <!-- ==================== ROW 5: BOTTOM ENGINEERING TELEMETRY STRIP ==================== -->
+        <Border Grid.Row="5" Background="{DynamicResource StudioFooterBarBrush}" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="0,1,0,0" Padding="10,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <DockPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <Ellipse DockPanel.Dock="Left" Width="6" Height="6" Fill="{DynamicResource StudioAccentHoverBrush}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{Binding StatusText}" ToolTip="{Binding StatusText}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="10.5"
+                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                </DockPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding PlaylistTotalDisplay}" Foreground="#9CC7F0" FontFamily="Consolas" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <CheckBox Content="Limiter" IsChecked="{Binding IsSoftLimiterEnabled, Mode=TwoWay}" FontSize="10" Margin="0,0,8,0" ToolTip="Broadcast peak limiter (-1 dBFS)"/>
+                    <ComboBox ItemsSource="{Binding AvailableLoudnessTargets}" SelectedItem="{Binding TargetLoudnessLufs, Mode=TwoWay}"
+                              Width="52" Padding="4,1" Margin="0,0,8,0" FontSize="10" ToolTip="Target LUFS loudness"/>
+                    <TextBlock Text="{Binding AudioStatusLabel}" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="10" Margin="0,0,10,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="GAIN" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="9.5" FontWeight="Bold" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                    <Slider Width="76" Value="{Binding Volume, Mode=TwoWay}" Minimum="0" Maximum="1" SmallChange="0.05" LargeChange="0.1"
+                            IsEnabled="{Binding IsAudioSupported}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBlock Text="{Binding VolumePercentDisplay}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontFamily="Consolas" FontSize="10.5" Width="34" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

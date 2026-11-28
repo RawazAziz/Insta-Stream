@@ -1,0 +1,68 @@
+<p align="center">
+  <img src="src/InstaStream.UI/Assets/instastream-logo.png" width="120" alt="Insta Stream Logo" />
+</p>
+
+<h1 align="center">Insta Stream 1.0</h1>
+
+<p align="center">
+  Windows WPF broadcast playout, live input switching, SkiaSharp CG graphics, and LAN remote control console built on .NET 8.
+</p>
+
+---
+
+## Features
+
+- **Dual-Monitor Playout Console (Preview & Program):** Cue, preview, trim (`In`/`Out`), split-on-trim, drag-and-drop reorder, and instant `TAKE` transitions to air.
+- **Broad Media & Live Input Support:**
+  - Local video/audio playback via Windows Media Foundation
+  - Images and generated SMPTE color-bar test patterns (`test://`)
+  - Live webcam and capture cards (`cam://`)
+  - Network streams (`rtmp://`, `rtmps://`, `srt://`, `rtsp://`, `http(s)://`, `udp://`, `tcp://`, `mms://`) via FFmpeg
+  - Live NDI sources (`ndi://`) and LAN NDI output via NewTek/Vizrt NDI Runtime
+- **Real-Time Character Generator (CG):** SkiaSharp overlay engine supporting layered graphics, news tickers, `.srt` subtitles, and QuickTime RGBA `.mov` overlays.
+- **Broadcast Scheduling & Automation:** Time-triggered schedule entries, recurring day rules, ad-break markers, watch-folder auto-ingest, CSV/PDF play logs, and crash recovery checkpoints.
+- **Embedded Web Remote:** Local ASP.NET Core remote control host protected by an `X-Api-Key` header.
+- **Persistence & Security:** EF Core 8 SQLite storage (`InstaStreamDbContext`), XML rundown import/export, operator PIN lock, and Windows DPAPI encryption for stream keys.
+
+## Repository Structure
+
+```text
+├── installer/               # Inno Setup 6 script (InstaStream.iss) & installer build script
+└── src/
+    ├── InstaStream.Core/    # Domain models, interfaces, schedule helpers, DPAPI protection
+    ├── InstaStream.Data/    # EF Core 8 SQLite DbContext, migrations, XML rundown serializer
+    ├── InstaStream.Engine/  # Playback engine, decoders, SkiaSharp CG, NDI/NAudio output, scheduler
+    ├── InstaStream.Web/     # ASP.NET Core remote control host & endpoints
+    └── InstaStream.UI/      # WPF broadcast studio application (.NET 8)
+```
+
+## Prerequisites
+
+- **OS:** Windows 10 / 11 (x64)
+- **SDK:** [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (`net8.0-windows10.0.17763.0`)
+- **Optional Runtime Tools:**
+  - `ffmpeg.exe` on `PATH` (or alongside the app executable) for network stream decoding and RGBA `.mov` CG overlays
+  - [NDI Runtime](https://ndi.video/tools/) for LAN NDI input/output
+  - [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only required to compile the Windows installer)
+
+## Build & Run
+
+```powershell
+# Restore and build the full solution
+dotnet build InstaStream.slnx -c Release
+
+# Launch the desktop playout console
+dotnet run --project src/InstaStream.UI
+```
+
+### Build the Windows Setup Installer
+
+```powershell
+.\installer\build-installer.ps1
+```
+
+Outputs a self-contained x64 Windows installer to `installer/output/InstaStreamSetup-1.0.0-x64.exe` (bundling `.NET 8`, `ffmpeg.exe` when present, and Microsoft VC++ Redistributable verification).
+
+## Author
+
+**Rawaz** — [rawazaziz8@gmail.com](mailto:rawazaziz8@gmail.com)
