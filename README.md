@@ -5,7 +5,7 @@
 <h1 align="center">Insta Stream 1.0</h1>
 
 <p align="center">
-  Windows WPF broadcast playout, live input switching, SkiaSharp CG graphics, and LAN remote control console built on .NET 8.
+  An <strong>InstaPlayout alternative</strong> — Windows WPF broadcast playout, live input switching, SkiaSharp CG graphics, and LAN remote control console built on .NET 8.
 </p>
 
 ---
@@ -63,6 +63,8 @@ dotnet run --project src/InstaStream.UI
 
 Outputs a self-contained x64 Windows installer to `installer/output/InstaStreamSetup-1.0.0-x64.exe` (bundling `.NET 8`, `ffmpeg.exe` when present, and Microsoft VC++ Redistributable verification).
 
-## Author
+## Author & Support
 
 **Rawaz** — [rawazaziz8@gmail.com](mailto:rawazaziz8@gmail.com)
+
+I'm from the **Kurdistan Region, Iraq**, which is why you can't support me or buy me a coffee through standard online donation platforms :) — if this project helps you, giving the repo a star or reaching out with feedback means a lot!
