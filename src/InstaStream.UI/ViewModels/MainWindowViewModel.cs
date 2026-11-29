@@ -825,6 +825,8 @@ public partial class MainWindowViewModel : ObservableObject
     partial void OnLoopPlaylistChanged(bool value)
     {
         if (_playbackEngine is FFmpegPlaybackEngine eng) eng.LoopPlaylist = value;
+        UpdatePredictedAirTimes();
+        UpdateNextItem();
         _ = PersistPlaylistSafeAsync();
     }
 
@@ -2706,12 +2708,6 @@ public partial class MainWindowViewModel : ObservableObject
 
         if (activeIdx >= 0 && (PlaybackState == PlaybackState.Playing || PlaybackState == PlaybackState.Paused))
         {
-            for (int i = 0; i < activeIdx; i++)
-            {
-                PlaylistItems[i].PredictedStartDisplay = "AIRED";
-                PlaylistItems[i].PredictedEndDisplay = "--:--:--";
-            }
-
             var activeItem = PlaylistItems[activeIdx];
             activeItem.PredictedStartDisplay = PlaybackState == PlaybackState.Playing ? "ON AIR" : "CUED";
 
@@ -2772,6 +2768,23 @@ public partial class MainWindowViewModel : ObservableObject
                 cursor = UpdateScheduledWindowForItem(PlaylistItems[i], cursor);
             }
             _computedPlaylistEndLocal = cursor;
+
+            if (LoopPlaylist)
+            {
+                var nextLoopCursor = cursor;
+                for (int i = 0; i < activeIdx; i++)
+                {
+                    nextLoopCursor = UpdateScheduledWindowForItem(PlaylistItems[i], nextLoopCursor);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < activeIdx; i++)
+                {
+                    PlaylistItems[i].PredictedStartDisplay = "AIRED";
+                    PlaylistItems[i].PredictedEndDisplay = "--:--:--";
+                }
+            }
         }
         else
         {
