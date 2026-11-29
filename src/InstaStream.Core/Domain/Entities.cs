@@ -141,6 +141,9 @@ public class PlaylistItem
 
     public string? Notes { get; set; }
 
+    [NotMapped]
+    public TimeSpan? FixedStartTime { get; set; }
+
     public DateTime AddedAt { get; set; } = DateTime.UtcNow;
 
     public TimeSpan EffectiveDuration => MediaItem?.HasValidOutPoint == true && MediaItem.OutPoint > MediaItem.InPoint

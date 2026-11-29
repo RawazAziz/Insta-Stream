@@ -32,6 +32,7 @@ public sealed class PlayoutPersistenceService
         public AspectRatioMode AspectRatioMode { get; set; }
         public AudioTrackSelection AudioTrack { get; set; }
         public double AudioGainDb { get; set; }
+        public long? FixedStartTicks { get; set; }
         public string? UserNotes { get; set; }
     }
 
@@ -184,7 +185,10 @@ public sealed class PlayoutPersistenceService
                     else
                     {
                         dbMedia.Name = source.MediaItem.Name;
-                        dbMedia.Duration = source.MediaItem.Duration;
+                        if (ShouldReplaceMediaDuration(dbMedia.Duration, source.MediaItem.Duration))
+                        {
+                            dbMedia.Duration = source.MediaItem.Duration;
+                        }
                         dbMedia.InPoint = source.MediaItem.InPoint;
                         dbMedia.OutPoint = source.MediaItem.OutPoint;
                         dbMedia.HasValidOutPoint = source.MediaItem.HasValidOutPoint;
@@ -200,6 +204,11 @@ public sealed class PlayoutPersistenceService
                         dbMedia.ModifiedAt = DateTime.UtcNow;
                     }
                     mediaCache[path] = dbMedia;
+                }
+                else if (ShouldHealDuplicateSlotDuration(dbMedia.Duration, source.MediaItem.Duration))
+                {
+                    dbMedia.Duration = source.MediaItem.Duration;
+                    dbMedia.ModifiedAt = DateTime.UtcNow;
                 }
 
                 // Preserve distinct per-slot in-memory MediaItem IDs so duplicate/split clips never collide
@@ -226,7 +235,7 @@ public sealed class PlayoutPersistenceService
                     Transition = source.Transition,
                     TransitionDuration = source.TransitionDuration,
                     CGTemplateId = validCgId,
-                    Notes = EncodeSlotNotes(source.Notes, source.MediaItem)
+                    Notes = EncodeSlotNotes(source.Notes, source.MediaItem, source.FixedStartTime)
                 };
                 await db.PlaylistItems.AddAsync(newItem).ConfigureAwait(false);
             }
@@ -659,7 +668,7 @@ public sealed class PlayoutPersistenceService
         }
     }
 
-    private static string EncodeSlotNotes(string? rawNotes, MediaItem media)
+    private static string EncodeSlotNotes(string? rawNotes, MediaItem media, TimeSpan? fixedStartTime = null)
     {
         var meta = new PlaylistSlotMetadata
         {
@@ -671,9 +680,38 @@ public sealed class PlayoutPersistenceService
             AspectRatioMode = media.AspectRatioMode,
             AudioTrack = media.AudioTrack,
             AudioGainDb = media.AudioGainDb,
+            FixedStartTicks = fixedStartTime.HasValue ? NormalizeTimeOfDay(fixedStartTime.Value).Ticks : null,
             UserNotes = StripSlotMetadata(rawNotes)
         };
         return ClipMetaPrefix + JsonSerializer.Serialize(meta) + ClipMetaSuffix;
+    }
+
+    private static readonly TimeSpan FallbackDurationSentinel = TimeSpan.FromSeconds(30);
+
+    private static bool ShouldReplaceMediaDuration(TimeSpan existingDuration, TimeSpan candidateDuration)
+    {
+        if (candidateDuration <= TimeSpan.Zero) return false;
+        if (candidateDuration == FallbackDurationSentinel &&
+            existingDuration > TimeSpan.Zero &&
+            existingDuration != FallbackDurationSentinel)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static bool ShouldHealDuplicateSlotDuration(TimeSpan existingDuration, TimeSpan candidateDuration)
+    {
+        if (candidateDuration <= TimeSpan.Zero) return false;
+        if (existingDuration <= TimeSpan.Zero) return true;
+        return existingDuration == FallbackDurationSentinel && candidateDuration != FallbackDurationSentinel;
+    }
+
+    private static TimeSpan NormalizeTimeOfDay(TimeSpan value)
+    {
+        var ticks = value.Ticks % TimeSpan.TicksPerDay;
+        if (ticks < 0) ticks += TimeSpan.TicksPerDay;
+        return TimeSpan.FromTicks(ticks);
     }
 
     private static string? StripSlotMetadata(string? rawNotes)
@@ -727,6 +765,9 @@ public sealed class PlayoutPersistenceService
                             cloned.AspectRatioMode = meta.AspectRatioMode;
                             cloned.AudioTrack = meta.AudioTrack;
                             cloned.AudioGainDb = meta.AudioGainDb;
+                            item.FixedStartTime = meta.FixedStartTicks.HasValue
+                                ? NormalizeTimeOfDay(TimeSpan.FromTicks(meta.FixedStartTicks.Value))
+                                : null;
                             item.Notes = meta.UserNotes;
                         }
                     }

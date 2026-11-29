@@ -318,18 +318,24 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 await _currentDecoder.OpenAsync(item.FilePath).ConfigureAwait(false);
             }
 
-            item.Duration = metadata.Duration;
-            item.Width = metadata.Width;
-            item.Height = metadata.Height;
-            item.FrameRate = metadata.FrameRate;
+            if (metadata.Duration > TimeSpan.Zero) item.Duration = metadata.Duration;
+            if (metadata.Width > 0) item.Width = metadata.Width;
+            if (metadata.Height > 0) item.Height = metadata.Height;
+            if (metadata.FrameRate > 0) item.FrameRate = metadata.FrameRate;
             if (!string.IsNullOrEmpty(metadata.VideoCodec)) item.VideoCodec = metadata.VideoCodec;
             if (!string.IsNullOrEmpty(metadata.AudioCodec)) item.AudioCodec = metadata.AudioCodec;
-            item.FileSize = metadata.FileSize;
+            if (metadata.FileSize > 0) item.FileSize = metadata.FileSize;
+
+            bool isLiveOrStream = item.MediaType == MediaType.Stream ||
+                (!string.IsNullOrEmpty(item.FilePath) && FfmpegStreamDecoder.IsStreamUri(item.FilePath));
+            var resolvedDuration = metadata.Duration > TimeSpan.Zero
+                ? metadata.Duration
+                : (!isLiveOrStream ? item.Duration : TimeSpan.Zero);
 
             _currentItem = item;
             _duration = item.HasValidOutPoint && item.OutPoint > item.InPoint
                 ? item.OutPoint - item.InPoint
-                : metadata.Duration;
+                : resolvedDuration;
 
             _position = item.InPoint;
             _lastAudioPosition = item.InPoint;

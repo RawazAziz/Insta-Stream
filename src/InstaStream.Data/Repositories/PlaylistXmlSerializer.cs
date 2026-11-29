@@ -61,6 +61,11 @@ public static class PlaylistXmlSerializer
                         new XElement("TransitionDurationMs", ((int)Math.Round(item.TransitionDuration.TotalMilliseconds)).ToString(CultureInfo.InvariantCulture))
                     );
 
+                    if (item.FixedStartTime.HasValue)
+                    {
+                        clipEl.Add(new XElement("FixedStartTime", item.FixedStartTime.Value.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture)));
+                    }
+
                     if (item.CGTemplate != null)
                     {
                         clipEl.Add(new XElement("CgTemplate",
@@ -214,6 +219,15 @@ public static class PlaylistXmlSerializer
                 }
             }
 
+            TimeSpan? fixedStart = null;
+            var fixedStartStr = ((string?)clipEl.Element("FixedStartTime"))?.Trim();
+            if (!string.IsNullOrEmpty(fixedStartStr) &&
+                TimeSpan.TryParse(fixedStartStr, CultureInfo.InvariantCulture, out var parsedFixed) &&
+                parsedFixed >= TimeSpan.Zero && parsedFixed < TimeSpan.FromDays(1))
+            {
+                fixedStart = parsedFixed;
+            }
+
             playlist.Items.Add(new PlaylistItem
             {
                 Id = Guid.NewGuid(),
@@ -222,6 +236,7 @@ public static class PlaylistXmlSerializer
                 MediaItem = media,
                 Transition = trans,
                 TransitionDuration = TimeSpan.FromMilliseconds(transMs),
+                FixedStartTime = fixedStart,
                 CGTemplateId = cgTemplate?.Id,
                 CGTemplate = cgTemplate
             });

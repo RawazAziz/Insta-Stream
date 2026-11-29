@@ -596,6 +596,168 @@ public partial class MainWindow : Window
         }
     }
 
+    private void SetFixedStartMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel vm) return;
+        var target = vm.SelectedItem ?? RundownGrid.SelectedItems.OfType<PlaylistItemViewModel>().FirstOrDefault();
+        if (target == null)
+        {
+            vm.StatusText = "Select a clip in the playlist first.";
+            return;
+        }
+
+        TimeSpan initial = target.FixedStartTime
+            ?? (TimeSpan.TryParse(target.PredictedStartDisplay, out var displayed) ? displayed : DateTime.Now.TimeOfDay);
+        var (accepted, parsedTime, clearPin) = ShowTimeOfDayPrompt(
+            title: "Set Fixed Start Time",
+            prompt: $"Lock Start Time (HH:mm or HH:mm:ss) for:\n{target.MediaItem.Name}",
+            initialTime: initial,
+            allowClear: target.FixedStartTime.HasValue,
+            confirmText: "Pin Time");
+
+        if (!accepted) return;
+        vm.SetSelectedFixedStartTime(clearPin ? null : parsedTime);
+    }
+
+    private void SetPlaylistStartMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel vm) return;
+        TimeSpan initial = DateTime.Now.TimeOfDay;
+        if (vm.PlaylistItems.Count > 0 && TimeSpan.TryParse(vm.PlaylistItems[0].PredictedStartDisplay, out var firstTime))
+        {
+            initial = firstTime;
+        }
+
+        var (accepted, parsedTime, _) = ShowTimeOfDayPrompt(
+            title: "Set Playlist Start Time",
+            prompt: "Anchor unpinned rundown Start Time (HH:mm or HH:mm:ss):",
+            initialTime: initial,
+            allowClear: false,
+            confirmText: "Set Start");
+
+        if (accepted && parsedTime.HasValue)
+        {
+            vm.SetPlaylistStartTime(parsedTime.Value);
+        }
+    }
+
+    private (bool Accepted, TimeSpan? Time, bool ClearPin) ShowTimeOfDayPrompt(
+        string title,
+        string prompt,
+        TimeSpan initialTime,
+        bool allowClear,
+        string confirmText)
+    {
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = title,
+            Width = 340,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(18, 22, 29)),
+            Foreground = System.Windows.Media.Brushes.White
+        };
+
+        var root = new StackPanel { Margin = new Thickness(14) };
+        root.Children.Add(new TextBlock
+        {
+            Text = prompt,
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 8),
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(210, 218, 230))
+        });
+
+        var box = new TextBox
+        {
+            Text = MainWindowViewModel.NormalizeTimeOfDay(initialTime).ToString(@"hh\:mm\:ss"),
+            Padding = new Thickness(6, 4, 6, 4),
+            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+            FontSize = 13.5
+        };
+        box.SelectAll();
+        root.Children.Add(box);
+
+        var errorText = new TextBlock
+        {
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 130, 130)),
+            FontSize = 11,
+            Margin = new Thickness(0, 6, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+        root.Children.Add(errorText);
+
+        bool accepted = false;
+        bool clearPin = false;
+        TimeSpan? resultTime = null;
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+
+        if (allowClear)
+        {
+            var clearBtn = new Button { Content = "Unpin", Width = 72, Margin = new Thickness(0, 0, 8, 0) };
+            clearBtn.Click += (_, _) =>
+            {
+                accepted = true;
+                clearPin = true;
+                dialog.DialogResult = true;
+            };
+            buttons.Children.Add(clearBtn);
+        }
+
+        var okBtn = new Button { Content = confirmText, Width = 80, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        okBtn.Click += (_, _) =>
+        {
+            if (TryParseTimeOfDayInput(box.Text, out var parsed))
+            {
+                accepted = true;
+                resultTime = parsed;
+                dialog.DialogResult = true;
+            }
+            else
+            {
+                errorText.Text = "Enter valid 24-hour time as HH:mm or HH:mm:ss (e.g. 18:00).";
+                errorText.Visibility = Visibility.Visible;
+            }
+        };
+        var cancelBtn = new Button { Content = "Cancel", Width = 72, IsCancel = true };
+        buttons.Children.Add(okBtn);
+        buttons.Children.Add(cancelBtn);
+        root.Children.Add(buttons);
+
+        dialog.Content = root;
+        dialog.Loaded += (_, _) =>
+        {
+            box.Focus();
+            box.SelectAll();
+        };
+
+        return dialog.ShowDialog() == true ? (accepted, resultTime, clearPin) : (false, null, false);
+    }
+
+    private static bool TryParseTimeOfDayInput(string? raw, out TimeSpan timeOfDay)
+    {
+        timeOfDay = TimeSpan.Zero;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        var parts = raw.Trim().Split(':');
+        if (parts.Length is < 2 or > 3) return false;
+        if (!int.TryParse(parts[0], out int h) || h < 0 || h > 23) return false;
+        if (!int.TryParse(parts[1], out int m) || m < 0 || m > 59) return false;
+        int s = 0;
+        if (parts.Length == 3 && (!int.TryParse(parts[2], out s) || s < 0 || s > 59)) return false;
+
+        timeOfDay = new TimeSpan(h, m, s);
+        return true;
+    }
+
     private int? ShowMoveToPositionPrompt(int currentSlot, int maxSlot)
     {
         var dialog = new Window
@@ -707,6 +869,13 @@ public partial class MainWindow : Window
 
         JumpMenuItem.IsEnabled = single;
         SendToPvwMenuItem.IsEnabled = single;
+        SetFixedStartMenuItem.IsEnabled = single;
+        SetFixedStartMenuItem.Header = single && selectedItems[0].FixedStartTime is TimeSpan fixedTime
+            ? $"Change Fixed Start Time ({fixedTime:hh\\:mm\\:ss})..."
+            : "Set Fixed Start Time...";
+        bool anyPinned = selectedItems.Any(i => i.FixedStartTime.HasValue);
+        ClearFixedStartMenuItem.IsEnabled = anyPinned;
+        ClearFixedStartMenuItem.Header = single ? "Clear Fixed Start Time" : $"Clear Fixed Start Time ({selectedItems.Count(i => i.FixedStartTime.HasValue)} clips)";
         TrimClipMenuItem.IsEnabled = single;
         MoveToPositionMenuItem.IsEnabled = vm.PlaylistItems.Count > 1;
         MoveToPositionMenuItem.Header = single ? "Move to Position #..." : $"Move {count} Clips to Position #...";

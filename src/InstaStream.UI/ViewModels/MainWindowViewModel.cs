@@ -85,6 +85,9 @@ public partial class MainWindowViewModel : ObservableObject
     private TimeSpan _anchoredActiveEffDuration;
     private TimeSpan _anchoredActiveInPoint;
     private DateTime _anchoredActiveClipEnd;
+    private DateTime? _rundownAnchorStart;
+    private DateTime? _pausedFrozenClipEnd;
+    private DateTime? _computedPlaylistEndLocal;
     private DateTime _lastCpuSampleUtc = DateTime.MinValue;
     private TimeSpan _lastCpuProcessorTime;
 
@@ -307,6 +310,8 @@ public partial class MainWindowViewModel : ObservableObject
     public ICommand AddScheduleCommand { get; }
     public ICommand RemoveScheduleCommand { get; }
     public ICommand CheckScheduleConflictsCommand { get; }
+    public ICommand ClearSelectedFixedStartCommand { get; }
+    public ICommand SyncRundownTimesToNowCommand { get; }
     public ICommand RefreshLogsCommand { get; }
     public ICommand ExportLogsCsvCommand { get; }
     public ICommand ExportLogsPdfCommand { get; }
@@ -403,6 +408,8 @@ public partial class MainWindowViewModel : ObservableObject
         AddScheduleCommand = new AsyncRelayCommand(AddScheduleEntryAsync);
         RemoveScheduleCommand = new AsyncRelayCommand(RemoveSelectedScheduleAsync);
         CheckScheduleConflictsCommand = new AsyncRelayCommand(CheckScheduleConflictsAsync);
+        ClearSelectedFixedStartCommand = new RelayCommand(ClearSelectedFixedStartTime);
+        SyncRundownTimesToNowCommand = new RelayCommand(SyncRundownTimesToNow);
         RefreshLogsCommand = new AsyncRelayCommand(RefreshAsRunLogsAsync);
         ExportLogsCsvCommand = new AsyncRelayCommand(ExportLogsCsvAsync);
         ExportLogsPdfCommand = new AsyncRelayCommand(ExportLogsPdfAsync);
@@ -436,9 +443,16 @@ public partial class MainWindowViewModel : ObservableObject
     {
         _onStateChanged = (_, state) => RunOnUi(() =>
         {
+            var prevState = PlaybackState;
             PlaybackState = state;
             if (state == PlaybackState.Stopped && CurrentItem == null)
             {
+                if (prevState != PlaybackState.Stopped)
+                {
+                    _rundownAnchorStart = PlaylistItems.Count > 0 ? TruncateToWholeSecond(DateTime.Now) : null;
+                }
+                _hasAnchoredClipEnd = false;
+                _pausedFrozenClipEnd = null;
                 Position = TimeSpan.Zero;
                 PositionSeconds = 0.0;
                 CanSeek = false;
@@ -448,6 +462,13 @@ public partial class MainWindowViewModel : ObservableObject
                 PositionDisplay = "00:00:00";
                 RemainingDisplay = "-00:00:00";
                 UpdateActiveMarker();
+                UpdatePredictedAirTimes();
+                UpdatePlayoutStatusHud();
+            }
+            else if (state == PlaybackState.Paused && prevState != PlaybackState.Paused)
+            {
+                _hasAnchoredClipEnd = false;
+                _pausedFrozenClipEnd = null;
                 UpdatePredictedAirTimes();
                 UpdatePlayoutStatusHud();
             }
@@ -489,13 +510,20 @@ public partial class MainWindowViewModel : ObservableObject
             RunOnUi(() =>
             {
                 Position = e.Position;
+                if (!e.Clip.HasValidOutPoint &&
+                    !IsLiveOrStreamUri(e.Clip.FilePath) &&
+                    e.Position.TotalSeconds > DurationSeconds)
+                {
+                    DurationSeconds = Math.Max(DurationSeconds, e.Position.TotalSeconds);
+                }
                 if (!IsUserSeeking)
                 {
-                    PositionSeconds = Math.Clamp(e.Position.TotalSeconds, 0.0, DurationSeconds);
+                    PositionSeconds = Math.Clamp(e.Position.TotalSeconds, 0.0, Math.Max(0.1, DurationSeconds));
                 }
                 PositionDisplay = e.Position.ToString(@"hh\:mm\:ss");
 
                 var endBound = Duration > TimeSpan.Zero ? Duration : e.Clip.Duration;
+                if (endBound < TimeSpan.Zero) endBound = TimeSpan.Zero;
                 if (endBound <= TimeSpan.Zero && IsLiveOrStreamUri(e.Clip.FilePath))
                 {
                     RemainingDisplay = "LIVE";
@@ -512,7 +540,7 @@ public partial class MainWindowViewModel : ObservableObject
                 UpdatePlayoutStatusHud(recomputeSummary: false);
 
                 var uiNow = DateTime.UtcNow;
-                if ((uiNow - _lastPredictedTimeRefreshUtc) >= TimeSpan.FromMilliseconds(500))
+                if (!_hasAnchoredClipEnd || NeedsActiveEndReanchor())
                 {
                     _lastPredictedTimeRefreshUtc = uiNow;
                     UpdatePredictedAirTimes();
@@ -627,7 +655,17 @@ public partial class MainWindowViewModel : ObservableObject
 
     private void OnClipActivated(MediaItem item, bool isCuedHold)
     {
+        bool clipChanged = CurrentItem?.Id != item.Id;
         CurrentItem = item;
+        if (clipChanged)
+        {
+            Position = item.InPoint;
+            PositionSeconds = item.InPoint.TotalSeconds;
+            PositionDisplay = item.InPoint.ToString(@"hh\:mm\:ss");
+        }
+        _hasAnchoredClipEnd = false;
+        _pausedFrozenClipEnd = null;
+
         var effDur = item.HasValidOutPoint && item.OutPoint > item.InPoint
             ? item.OutPoint - item.InPoint
             : item.Duration;
@@ -635,9 +673,42 @@ public partial class MainWindowViewModel : ObservableObject
         DurationSeconds = Math.Max(0.1, (item.HasValidOutPoint && item.OutPoint > item.InPoint ? item.OutPoint : item.Duration).TotalSeconds);
         CanSeek = item.Duration > TimeSpan.Zero && !IsLiveOrStreamUri(item.FilePath);
         DurationDisplay = effDur <= TimeSpan.Zero && IsLiveOrStreamUri(item.FilePath) ? "LIVE" : effDur.ToString(@"hh\:mm\:ss");
+
+        var prevTotalDuration = _cachedPlaylistTotalDuration;
+        bool playlistRowMatched = false;
+        foreach (var vm in PlaylistItems)
+        {
+            if (vm.MediaItem.Id != item.Id) continue;
+            if (!ReferenceEquals(vm.MediaItem, item))
+            {
+                if (item.Duration > TimeSpan.Zero) vm.MediaItem.Duration = item.Duration;
+                if (item.Width > 0) vm.MediaItem.Width = item.Width;
+                if (item.Height > 0) vm.MediaItem.Height = item.Height;
+                if (item.FrameRate > 0) vm.MediaItem.FrameRate = item.FrameRate;
+                if (!string.IsNullOrWhiteSpace(item.VideoCodec)) vm.MediaItem.VideoCodec = item.VideoCodec;
+                if (!string.IsNullOrWhiteSpace(item.AudioCodec)) vm.MediaItem.AudioCodec = item.AudioCodec;
+                if (item.FileSize > 0) vm.MediaItem.FileSize = item.FileSize;
+            }
+            vm.RefreshDisplay();
+            playlistRowMatched = true;
+            break;
+        }
+
         UpdateActiveMarker();
         UpdateNextItem();
-        UpdatePredictedAirTimes();
+        if (playlistRowMatched)
+        {
+            UpdatePlaylistTotals();
+            if (prevTotalDuration > TimeSpan.Zero && _cachedPlaylistTotalDuration != prevTotalDuration)
+            {
+                _ = PersistPlaylistSafeAsync();
+            }
+        }
+        else
+        {
+            UpdatePredictedAirTimes();
+            UpdatePlayoutStatusHud();
+        }
         UpdatePlaceholder();
 
         var mediaInfo = item.Width > 0 && item.Height > 0
@@ -714,6 +785,10 @@ public partial class MainWindowViewModel : ObservableObject
     private void ApplyLoadedPlaylist(Playlist playlist)
     {
         PlaylistItems.Clear();
+        _hasAnchoredClipEnd = false;
+        _pausedFrozenClipEnd = null;
+        _rundownAnchorStart = playlist.Items.Any() ? TruncateToWholeSecond(DateTime.Now) : null;
+
         int idx = 0;
         foreach (var pi in playlist.Items.OrderBy(i => i.Order))
         {
@@ -724,7 +799,8 @@ public partial class MainWindowViewModel : ObservableObject
                 pi.Transition,
                 pi.TransitionDuration,
                 pi.CGTemplateId,
-                pi.CGTemplate?.Name);
+                pi.CGTemplate?.Name,
+                pi.FixedStartTime);
             PlaylistItems.Add(vm);
         }
         CurrentPlaylistName = playlist.Name;
@@ -1065,15 +1141,19 @@ public partial class MainWindowViewModel : ObservableObject
     public async Task SeekToSecondsAsync(double seconds)
     {
         if (!CanSeek) return;
-        await _playbackEngine.SeekAsync(TimeSpan.FromSeconds(Math.Clamp(seconds, 0.0, DurationSeconds)));
+        var targetPos = TimeSpan.FromSeconds(Math.Clamp(seconds, 0.0, DurationSeconds));
+        await _playbackEngine.SeekAsync(targetPos);
+        Position = targetPos;
+        _hasAnchoredClipEnd = false;
+        _pausedFrozenClipEnd = null;
+        UpdatePredictedAirTimes();
+        UpdatePlayoutStatusHud();
     }
 
     private void UpdateWallClockAndCountdown()
     {
         WallClockDisplay = DateTime.Now.ToString("HH:mm:ss");
         SampleCpuUsage();
-        UpdatePredictedAirTimes();
-        UpdatePlayoutStatusHud();
         if (_scheduler != null)
         {
             var nowUtc = DateTime.UtcNow;
@@ -1309,7 +1389,6 @@ public partial class MainWindowViewModel : ObservableObject
 
             var rawElapsed = Position - CurrentItem.InPoint;
             if (rawElapsed > TimeSpan.Zero) elapsedInClip = rawElapsed;
-            if (effClipDur > TimeSpan.Zero && elapsedInClip > effClipDur) elapsedInClip = effClipDur;
 
             var remInClip = effClipDur > elapsedInClip ? effClipDur - elapsedInClip : TimeSpan.Zero;
             ClipProgressRatio = effClipDur > TimeSpan.Zero
@@ -1339,18 +1418,11 @@ public partial class MainWindowViewModel : ObservableObject
         PlaylistHudText = $"Playlist: {FormatHudDuration(totalDuration)} / {FormatHudDuration(remainingPlaylist)}";
         PlaylistElapsedTotalBadge = $"{FormatHudDuration(elapsedPlaylist)} / {FormatHudDuration(totalDuration)}";
 
-        DateTime playlistEndLocal;
-        if (PlaybackState == PlaybackState.Playing && _hasAnchoredClipEnd && CurrentItem != null && activeIdx >= 0 && activeIdx < totalCount)
+        if (totalCount > 0 && _computedPlaylistEndLocal == null)
         {
-            var activeEff = PlaylistItems[activeIdx].EffectiveDuration;
-            var remAfterActive = totalDuration - elapsedBeforeActive - activeEff;
-            if (remAfterActive < TimeSpan.Zero) remAfterActive = TimeSpan.Zero;
-            playlistEndLocal = _anchoredActiveClipEnd + remAfterActive;
+            UpdatePredictedAirTimes();
         }
-        else
-        {
-            playlistEndLocal = TruncateToWholeSecond(DateTime.Now) + remainingPlaylist;
-        }
+        DateTime playlistEndLocal = _computedPlaylistEndLocal ?? (TruncateToWholeSecond(DateTime.Now) + remainingPlaylist);
         PlaylistEndTimeHudText = totalCount > 0
             ? $"Playlist End Time: {playlistEndLocal:HH:mm:ss}"
             : "Playlist End Time: --:--:--";
@@ -1574,8 +1646,12 @@ public partial class MainWindowViewModel : ObservableObject
         PositionDisplay = "00:00:00";
         RemainingDisplay = "-00:00:00";
         CurrentItem = null;
+        _hasAnchoredClipEnd = false;
+        _pausedFrozenClipEnd = null;
+        _rundownAnchorStart = PlaylistItems.Count > 0 ? TruncateToWholeSecond(DateTime.Now) : null;
         UpdateActiveMarker();
         UpdatePredictedAirTimes();
+        UpdatePlayoutStatusHud();
         UpdatePlaceholder();
         _crashRecovery?.MarkCleanShutdown();
         StatusText = "Playout stopped. Playlist preserved.";
@@ -2000,6 +2076,10 @@ public partial class MainWindowViewModel : ObservableObject
         Duration = TimeSpan.Zero;
         DurationSeconds = 1.0;
         CanSeek = false;
+        _hasAnchoredClipEnd = false;
+        _pausedFrozenClipEnd = null;
+        _rundownAnchorStart = null;
+        _computedPlaylistEndLocal = null;
         LeftAudioLevel = 0.0;
         RightAudioLevel = 0.0;
         AudioPeakDbDisplay = "-∞ dB";
@@ -2538,7 +2618,7 @@ public partial class MainWindowViewModel : ObservableObject
                     cgName = savedTpl.Name;
                 }
 
-                var vm = new PlaylistItemViewModel(media, insertIndex, item.Transition, item.TransitionDuration, cgId, cgName);
+                var vm = new PlaylistItemViewModel(media, insertIndex, item.Transition, item.TransitionDuration, cgId, cgName, item.FixedStartTime);
                 insertIndex = InsertAtCursor(vm, insertIndex);
                 importedCount++;
             }
@@ -2614,10 +2694,14 @@ public partial class MainWindowViewModel : ObservableObject
         if (PlaylistItems.Count == 0)
         {
             _hasAnchoredClipEnd = false;
+            _pausedFrozenClipEnd = null;
+            _rundownAnchorStart = null;
+            _computedPlaylistEndLocal = null;
             return;
         }
 
         var now = DateTime.Now;
+        _rundownAnchorStart ??= TruncateToWholeSecond(now);
         var activeIdx = FindActivePlaylistIndex();
 
         if (activeIdx >= 0 && (PlaybackState == PlaybackState.Playing || PlaybackState == PlaybackState.Paused))
@@ -2635,26 +2719,26 @@ public partial class MainWindowViewModel : ObservableObject
             if (IsUnboundedLiveItem(activeItem))
             {
                 _hasAnchoredClipEnd = false;
+                _pausedFrozenClipEnd = null;
                 activeItem.PredictedEndDisplay = "LIVE";
                 cursor = TruncateToWholeSecond(now);
             }
             else
             {
-                var elapsed = Position - activeItem.MediaItem.InPoint;
-                if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
-                var rem = activeItem.EffectiveDuration - elapsed;
-                if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
+                var currentPos = CurrentItem?.Id == activeItem.MediaItem.Id ? Position : activeItem.MediaItem.InPoint;
+                var rem = ComputeRemainingForItem(activeItem, currentPos);
 
                 if (PlaybackState == PlaybackState.Playing)
                 {
+                    _pausedFrozenClipEnd = null;
                     var rawExpectedEnd = now + rem;
                     bool sameClip = _hasAnchoredClipEnd &&
                                     _anchoredActiveClipId == activeItem.MediaItem.Id &&
                                     _anchoredActiveEffDuration == activeItem.EffectiveDuration &&
                                     _anchoredActiveInPoint == activeItem.MediaItem.InPoint;
 
-                    // Keep the predicted end time locked solid across minor frame/clock jitter; re-anchor only on seek/pause/drift > 0.9s
-                    if (!sameClip || Math.Abs((rawExpectedEnd - _anchoredActiveClipEnd).TotalSeconds) > 0.90)
+                    // Keep the predicted end time locked solid across minor frame/clock jitter; re-anchor only on clip change or large jump (>3s)
+                    if (!sameClip || Math.Abs((rawExpectedEnd - _anchoredActiveClipEnd).TotalSeconds) > 3.0)
                     {
                         _anchoredActiveClipId = activeItem.MediaItem.Id;
                         _anchoredActiveEffDuration = activeItem.EffectiveDuration;
@@ -2666,8 +2750,18 @@ public partial class MainWindowViewModel : ObservableObject
                 }
                 else
                 {
-                    _hasAnchoredClipEnd = false;
-                    cursor = TruncateToWholeSecond(now) + rem;
+                    bool samePaused = _pausedFrozenClipEnd.HasValue &&
+                                      _anchoredActiveClipId == activeItem.MediaItem.Id &&
+                                      _anchoredActiveEffDuration == activeItem.EffectiveDuration &&
+                                      _anchoredActiveInPoint == activeItem.MediaItem.InPoint;
+                    if (!samePaused)
+                    {
+                        _anchoredActiveClipId = activeItem.MediaItem.Id;
+                        _anchoredActiveEffDuration = activeItem.EffectiveDuration;
+                        _anchoredActiveInPoint = activeItem.MediaItem.InPoint;
+                        _pausedFrozenClipEnd = RoundToWholeSecond(now + rem);
+                    }
+                    cursor = _pausedFrozenClipEnd!.Value;
                 }
 
                 activeItem.PredictedEndDisplay = cursor.ToString("HH:mm:ss");
@@ -2677,16 +2771,118 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 cursor = UpdateScheduledWindowForItem(PlaylistItems[i], cursor);
             }
+            _computedPlaylistEndLocal = cursor;
         }
         else
         {
             _hasAnchoredClipEnd = false;
-            var cursor = TruncateToWholeSecond(now);
+            _pausedFrozenClipEnd = null;
+            var cursor = _rundownAnchorStart.Value;
             for (int i = 0; i < PlaylistItems.Count; i++)
             {
                 cursor = UpdateScheduledWindowForItem(PlaylistItems[i], cursor);
             }
+            _computedPlaylistEndLocal = cursor;
         }
+    }
+
+    private static TimeSpan ComputeRemainingForItem(PlaylistItemViewModel activeItem, TimeSpan position)
+    {
+        var elapsed = position - activeItem.MediaItem.InPoint;
+        if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
+        var rem = activeItem.EffectiveDuration - elapsed;
+        return rem < TimeSpan.Zero ? TimeSpan.Zero : rem;
+    }
+
+    private bool NeedsActiveEndReanchor()
+    {
+        if (PlaybackState != PlaybackState.Playing || !_hasAnchoredClipEnd || CurrentItem == null)
+            return false;
+        int activeIdx = FindActivePlaylistIndex();
+        if (activeIdx < 0 || activeIdx >= PlaylistItems.Count) return false;
+        var activeItem = PlaylistItems[activeIdx];
+        if (activeItem.MediaItem.Id != _anchoredActiveClipId || IsUnboundedLiveItem(activeItem))
+            return false;
+
+        var rem = ComputeRemainingForItem(activeItem, Position);
+        var rawExpectedEnd = DateTime.Now + rem;
+        return Math.Abs((rawExpectedEnd - _anchoredActiveClipEnd).TotalSeconds) > 3.0;
+    }
+
+    public static TimeSpan NormalizeTimeOfDay(TimeSpan value)
+    {
+        var ticks = value.Ticks % TimeSpan.TicksPerDay;
+        if (ticks < 0) ticks += TimeSpan.TicksPerDay;
+        return TimeSpan.FromTicks(ticks);
+    }
+
+    private static DateTime ResolveFixedStartDateTime(DateTime referenceCursor, TimeSpan fixedTimeOfDay)
+    {
+        var normalized = NormalizeTimeOfDay(fixedTimeOfDay);
+        var candidate = referenceCursor.Date.Add(normalized);
+        if (candidate < referenceCursor - TimeSpan.FromHours(12))
+        {
+            candidate = candidate.AddDays(1);
+        }
+        return candidate;
+    }
+
+    public void SetPlaylistStartTime(TimeSpan startTimeOfDay)
+    {
+        if (!CheckUnlocked("set playlist start time")) return;
+        var normalized = NormalizeTimeOfDay(startTimeOfDay);
+        _rundownAnchorStart = TruncateToWholeSecond(DateTime.Today.Add(normalized));
+        UpdatePredictedAirTimes();
+        UpdatePlayoutStatusHud();
+        StatusText = $"Playlist start time anchored at {normalized:hh\\:mm\\:ss}.";
+    }
+
+    public void SyncRundownTimesToNow()
+    {
+        _rundownAnchorStart = PlaylistItems.Count > 0 ? TruncateToWholeSecond(DateTime.Now) : null;
+        _hasAnchoredClipEnd = false;
+        _pausedFrozenClipEnd = null;
+        UpdatePredictedAirTimes();
+        UpdatePlayoutStatusHud();
+        StatusText = "Synced unpinned rundown times to current clock (pinned slots preserved).";
+    }
+
+    public void SetSelectedFixedStartTime(TimeSpan? fixedStartTime)
+    {
+        if (!CheckUnlocked("set fixed start time")) return;
+        var target = SelectedItem ?? GetTargetItems().FirstOrDefault();
+        if (target == null)
+        {
+            StatusText = "Select a playlist clip first.";
+            return;
+        }
+
+        target.FixedStartTime = fixedStartTime.HasValue ? NormalizeTimeOfDay(fixedStartTime.Value) : null;
+        UpdatePredictedAirTimes();
+        UpdatePlayoutStatusHud();
+        _ = PersistPlaylistSafeAsync();
+
+        StatusText = target.FixedStartTime.HasValue
+            ? $"Pinned '{target.MediaItem.Name}' start time at {target.FixedStartTime.Value:hh\\:mm\\:ss}."
+            : $"Cleared fixed start time on '{target.MediaItem.Name}'.";
+    }
+
+    public void ClearSelectedFixedStartTime()
+    {
+        if (!CheckUnlocked("clear fixed start time")) return;
+        var targets = GetTargetItems().Where(t => t.FixedStartTime.HasValue).ToList();
+        if (targets.Count == 0) return;
+
+        foreach (var target in targets)
+        {
+            target.FixedStartTime = null;
+        }
+        UpdatePredictedAirTimes();
+        UpdatePlayoutStatusHud();
+        _ = PersistPlaylistSafeAsync();
+        StatusText = targets.Count == 1
+            ? $"Cleared fixed start time on '{targets[0].MediaItem.Name}'."
+            : $"Cleared fixed start time on {targets.Count} selected clips.";
     }
 
     private static DateTime TruncateToWholeSecond(DateTime dt)
@@ -2705,13 +2901,20 @@ public partial class MainWindowViewModel : ObservableObject
 
     private static DateTime UpdateScheduledWindowForItem(PlaylistItemViewModel item, DateTime startCursor)
     {
-        item.PredictedStartDisplay = startCursor.ToString("HH:mm:ss");
+        DateTime effectiveStart = item.FixedStartTime.HasValue
+            ? ResolveFixedStartDateTime(startCursor, item.FixedStartTime.Value)
+            : startCursor;
+
+        item.PredictedStartDisplay = item.FixedStartTime.HasValue
+            ? NormalizeTimeOfDay(item.FixedStartTime.Value).ToString(@"hh\:mm\:ss")
+            : effectiveStart.ToString("HH:mm:ss");
+
         if (IsUnboundedLiveItem(item))
         {
             item.PredictedEndDisplay = "LIVE";
-            return startCursor;
+            return effectiveStart;
         }
-        var endCursor = startCursor + item.EffectiveDuration;
+        var endCursor = effectiveStart + item.EffectiveDuration;
         item.PredictedEndDisplay = endCursor.ToString("HH:mm:ss");
         return endCursor;
     }
@@ -3727,6 +3930,7 @@ public partial class MainWindowViewModel : ObservableObject
         (media.Width <= 0 ||
          media.Height <= 0 ||
          media.Duration <= TimeSpan.Zero ||
+         media.Duration == TimeSpan.FromSeconds(30) ||
          string.IsNullOrWhiteSpace(media.VideoCodec) ||
          string.Equals(media.VideoCodec, "MF/H264-HEVC", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(media.AudioCodec, "MF/PCM-Audio", StringComparison.OrdinalIgnoreCase));
@@ -3734,6 +3938,8 @@ public partial class MainWindowViewModel : ObservableObject
     private async Task BackfillMediaTelemetryAsync(IReadOnlyList<PlaylistItemViewModel> items)
     {
         bool anyUpdated = false;
+        var metadataCache = new Dictionary<string, MediaMetadata>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var vm in items)
         {
             var media = vm.MediaItem;
@@ -3741,23 +3947,66 @@ public partial class MainWindowViewModel : ObservableObject
             if (missing != media.IsMissing)
             {
                 media.IsMissing = missing;
+                anyUpdated = true;
+                await RunOnUiAsync(() => vm.RefreshDisplay());
             }
             if (missing || !NeedsTelemetryProbe(media)) continue;
 
             try
             {
-                using var dec = _decoderFactory.CreateDecoder(media.FilePath);
-                var meta = await dec.ReadMetadataAsync(media.FilePath);
-                if (meta.Duration > TimeSpan.Zero && media.Duration <= TimeSpan.Zero) media.Duration = meta.Duration;
-                if (meta.Width > 0) media.Width = meta.Width;
-                if (meta.Height > 0) media.Height = meta.Height;
-                if (meta.FrameRate > 0) media.FrameRate = meta.FrameRate;
-                if (!string.IsNullOrWhiteSpace(meta.VideoCodec)) media.VideoCodec = meta.VideoCodec;
-                if (!string.IsNullOrWhiteSpace(meta.AudioCodec)) media.AudioCodec = meta.AudioCodec;
-                if (meta.FileSize > 0) media.FileSize = meta.FileSize;
-                anyUpdated = true;
+                if (!metadataCache.TryGetValue(media.FilePath, out var meta))
+                {
+                    using var dec = _decoderFactory.CreateDecoder(media.FilePath);
+                    meta = await dec.ReadMetadataAsync(media.FilePath);
+                    metadataCache[media.FilePath] = meta;
+                }
 
-                await RunOnUiAsync(() => vm.RefreshDisplay());
+                bool itemChanged = false;
+                if (meta.Duration > TimeSpan.Zero &&
+                    (media.Duration <= TimeSpan.Zero || media.Duration == TimeSpan.FromSeconds(30)) &&
+                    media.Duration != meta.Duration)
+                {
+                    media.Duration = meta.Duration;
+                    itemChanged = true;
+                }
+                if (meta.Width > 0 && media.Width != meta.Width)
+                {
+                    media.Width = meta.Width;
+                    itemChanged = true;
+                }
+                if (meta.Height > 0 && media.Height != meta.Height)
+                {
+                    media.Height = meta.Height;
+                    itemChanged = true;
+                }
+                if (meta.FrameRate > 0 && Math.Abs(media.FrameRate - meta.FrameRate) > 0.001)
+                {
+                    media.FrameRate = meta.FrameRate;
+                    itemChanged = true;
+                }
+                if (!string.IsNullOrWhiteSpace(meta.VideoCodec) &&
+                    !string.Equals(media.VideoCodec, meta.VideoCodec, StringComparison.Ordinal))
+                {
+                    media.VideoCodec = meta.VideoCodec;
+                    itemChanged = true;
+                }
+                if (!string.IsNullOrWhiteSpace(meta.AudioCodec) &&
+                    !string.Equals(media.AudioCodec, meta.AudioCodec, StringComparison.Ordinal))
+                {
+                    media.AudioCodec = meta.AudioCodec;
+                    itemChanged = true;
+                }
+                if (meta.FileSize > 0 && media.FileSize != meta.FileSize)
+                {
+                    media.FileSize = meta.FileSize;
+                    itemChanged = true;
+                }
+
+                if (itemChanged)
+                {
+                    anyUpdated = true;
+                    await RunOnUiAsync(() => vm.RefreshDisplay());
+                }
             }
             catch { }
         }
@@ -3803,6 +4052,11 @@ public partial class PlaylistItemViewModel : ObservableObject
     [ObservableProperty] private string _predictedEndDisplay = "--:--:--";
     [ObservableProperty] private Guid? _cgTemplateId;
     [ObservableProperty] private string _cgTemplateName = string.Empty;
+    [ObservableProperty] private TimeSpan? _fixedStartTime;
+
+    public bool IsFixedStartTime => FixedStartTime.HasValue;
+
+    partial void OnFixedStartTimeChanged(TimeSpan? value) => OnPropertyChanged(nameof(IsFixedStartTime));
 
     public PlaylistItemViewModel(
         MediaItem mediaItem,
@@ -3810,7 +4064,8 @@ public partial class PlaylistItemViewModel : ObservableObject
         TransitionType transition = TransitionType.Cut,
         TimeSpan? transitionDuration = null,
         Guid? cgTemplateId = null,
-        string? cgTemplateName = null)
+        string? cgTemplateName = null,
+        TimeSpan? fixedStartTime = null)
     {
         MediaItem = mediaItem;
         Index = index;
@@ -3818,6 +4073,7 @@ public partial class PlaylistItemViewModel : ObservableObject
         if (transitionDuration.HasValue) TransitionDuration = transitionDuration.Value;
         CgTemplateId = cgTemplateId;
         CgTemplateName = cgTemplateName ?? string.Empty;
+        _fixedStartTime = fixedStartTime.HasValue ? MainWindowViewModel.NormalizeTimeOfDay(fixedStartTime.Value) : null;
         _isMissingFile = MainWindowViewModel.EvaluateIsMissingFile(mediaItem);
     }
 
@@ -3866,6 +4122,7 @@ public partial class PlaylistItemViewModel : ObservableObject
             Order = Index,
             Transition = Transition,
             TransitionDuration = TransitionDuration,
+            FixedStartTime = FixedStartTime,
             CGTemplateId = CgTemplateId
         };
     }

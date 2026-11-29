@@ -740,21 +740,27 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                     if (position < TimeSpan.Zero) position = TimeSpan.Zero;
                     if (position > _duration && _duration > TimeSpan.Zero) position = _duration;
 
-                    var propVar = new PropVariant
+                    var pvar = Marshal.AllocCoTaskMem(24);
+                    try
                     {
-                        vt = 20, // VT_I8
-                        hVal = position.Ticks
-                    };
+                        for (int i = 0; i < 24; i++) Marshal.WriteByte(pvar, i, 0);
+                        Marshal.WriteInt16(pvar, 0, 20); // VT_I8
+                        Marshal.WriteInt64(pvar, 8, position.Ticks);
 
-                    var guidNull = Guid.Empty;
-                    int hr = _sourceReader.SetCurrentPosition(ref guidNull, ref propVar);
-                    if (hr == 0)
+                        var guidNull = Guid.Empty;
+                        int hr = _sourceReader.SetCurrentPosition(ref guidNull, pvar);
+                        if (hr == 0)
+                        {
+                            _position = position;
+                            _frameNumber = (long)(_position.TotalSeconds * _frameRate);
+                            _isEndOfStream = position >= _duration && _duration > TimeSpan.Zero;
+                            _isAudioEndOfStream = !_hasAudio || _isEndOfStream;
+                            return true;
+                        }
+                    }
+                    finally
                     {
-                        _position = position;
-                        _frameNumber = (long)(_position.TotalSeconds * _frameRate);
-                        _isEndOfStream = position >= _duration && _duration > TimeSpan.Zero;
-                        _isAudioEndOfStream = !_hasAudio || _isEndOfStream;
-                        return true;
+                        Marshal.FreeCoTaskMem(pvar);
                     }
 
                     return false;
@@ -820,22 +826,38 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
 
     private static TimeSpan ReadDuration(IMFSourceReader reader)
     {
+        IntPtr pvar = IntPtr.Zero;
         try
         {
+            pvar = Marshal.AllocCoTaskMem(24);
+            for (int i = 0; i < 24; i++) Marshal.WriteByte(pvar, i, 0);
+
             var guidDuration = MF_PD_DURATION;
-            int hr = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, ref guidDuration, out var propVar);
-            if (hr == 0 && propVar.vt == 21) // VT_UI8
+            int hr = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, ref guidDuration, pvar);
+            if (hr == 0)
             {
-                return TimeSpan.FromTicks((long)propVar.uhVal);
-            }
-            if (hr == 0 && propVar.vt == 20) // VT_I8
-            {
-                return TimeSpan.FromTicks(propVar.hVal);
+                ushort vt = unchecked((ushort)Marshal.ReadInt16(pvar, 0));
+                if (vt == 21 || vt == 20) // VT_UI8 or VT_I8
+                {
+                    long ticks = Marshal.ReadInt64(pvar, 8);
+                    if (ticks > 0)
+                    {
+                        return TimeSpan.FromTicks(ticks);
+                    }
+                }
             }
         }
         catch { }
+        finally
+        {
+            if (pvar != IntPtr.Zero)
+            {
+                try { PropVariantClear(pvar); } catch { }
+                Marshal.FreeCoTaskMem(pvar);
+            }
+        }
 
-        return TimeSpan.FromSeconds(30); // Fallback if container lacks header duration
+        return TimeSpan.Zero;
     }
 
     private static (int Width, int Height, int Stride, double FrameRate) ReadVideoFormat(IMFSourceReader reader)
@@ -1315,12 +1337,15 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
     [DllImport("mfplat.dll", ExactSpelling = true)]
     private static extern int MFCreateAttributes([MarshalAs(UnmanagedType.Interface)] out IMFAttributes ppMFAttributes, uint cInitialSize);
 
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int PropVariantClear(IntPtr pvar);
+
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("2cd2d921-c447-44a7-a13c-4adabfc247e3")]
     private interface IMFAttributes
     {
-        [PreserveSig] int GetItem(ref Guid guidKey, out PropVariant pValue);
+        [PreserveSig] int GetItem(ref Guid guidKey, IntPtr pValue);
         [PreserveSig] int GetItemType(ref Guid guidKey, out int pType);
-        [PreserveSig] int CompareItem(ref Guid guidKey, ref PropVariant Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+        [PreserveSig] int CompareItem(ref Guid guidKey, IntPtr Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int Compare(IntPtr pTheirs, int MatchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int GetUINT32(ref Guid guidKey, out uint punValue);
         [PreserveSig] int GetUINT64(ref Guid guidKey, out ulong punValue);
@@ -1333,7 +1358,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int GetBlob(ref Guid guidKey, [Out, MarshalAs(UnmanagedType.LPArray)] byte[] pBuf, uint cbBufSize, out uint pcbBlobSize);
         [PreserveSig] int GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
         [PreserveSig] int GetUnknown(ref Guid guidKey, ref Guid riid, out IntPtr ppv);
-        [PreserveSig] int SetItem(ref Guid guidKey, ref PropVariant Value);
+        [PreserveSig] int SetItem(ref Guid guidKey, IntPtr Value);
         [PreserveSig] int DeleteItem(ref Guid guidKey);
         [PreserveSig] int DeleteAllItems();
         [PreserveSig] int SetUINT32(ref Guid guidKey, uint unValue);
@@ -1346,7 +1371,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int LockStore();
         [PreserveSig] int UnlockStore();
         [PreserveSig] int GetCount(out uint pcItems);
-        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, out PropVariant pValue);
+        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
         [PreserveSig] int CopyAllItems(IntPtr pDest);
     }
 
@@ -1371,9 +1396,9 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("7FEE9E9A-4A89-47A6-899C-B6A53A70FB67")]
     private interface IMFActivate
     {
-        [PreserveSig] int GetItem(ref Guid guidKey, out PropVariant pValue);
+        [PreserveSig] int GetItem(ref Guid guidKey, IntPtr pValue);
         [PreserveSig] int GetItemType(ref Guid guidKey, out int pType);
-        [PreserveSig] int CompareItem(ref Guid guidKey, ref PropVariant Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+        [PreserveSig] int CompareItem(ref Guid guidKey, IntPtr Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int Compare(IntPtr pTheirs, int MatchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int GetUINT32(ref Guid guidKey, out uint punValue);
         [PreserveSig] int GetUINT64(ref Guid guidKey, out ulong punValue);
@@ -1386,7 +1411,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int GetBlob(ref Guid guidKey, [Out, MarshalAs(UnmanagedType.LPArray)] byte[] pBuf, uint cbBufSize, out uint pcbBlobSize);
         [PreserveSig] int GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
         [PreserveSig] int GetUnknown(ref Guid guidKey, ref Guid riid, out IntPtr ppv);
-        [PreserveSig] int SetItem(ref Guid guidKey, ref PropVariant Value);
+        [PreserveSig] int SetItem(ref Guid guidKey, IntPtr Value);
         [PreserveSig] int DeleteItem(ref Guid guidKey);
         [PreserveSig] int DeleteAllItems();
         [PreserveSig] int SetUINT32(ref Guid guidKey, uint unValue);
@@ -1399,7 +1424,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int LockStore();
         [PreserveSig] int UnlockStore();
         [PreserveSig] int GetCount(out uint pcItems);
-        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, out PropVariant pValue);
+        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
         [PreserveSig] int CopyAllItems(IntPtr pDest);
         [PreserveSig] int ActivateObject(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
         [PreserveSig] int ShutdownObject();
@@ -1414,7 +1439,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int GetNativeMediaType(uint dwStreamIndex, uint dwMediaTypeIndex, [MarshalAs(UnmanagedType.Interface)] out IMFMediaType ppMediaType);
         [PreserveSig] int GetCurrentMediaType(uint dwStreamIndex, [MarshalAs(UnmanagedType.Interface)] out IMFMediaType ppMediaType);
         [PreserveSig] int SetCurrentMediaType(uint dwStreamIndex, IntPtr pdwReserved, [MarshalAs(UnmanagedType.Interface)] IMFMediaType pMediaType);
-        [PreserveSig] int SetCurrentPosition(ref Guid guidTimeFormat, ref PropVariant varPosition);
+        [PreserveSig] int SetCurrentPosition(ref Guid guidTimeFormat, IntPtr varPosition);
         [PreserveSig] int ReadSample(
             uint dwStreamIndex,
             uint dwControlFlags,
@@ -1424,15 +1449,15 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
             [MarshalAs(UnmanagedType.Interface)] out IMFSample ppSample);
         [PreserveSig] int Flush(uint dwStreamIndex);
         [PreserveSig] int GetServiceForStream(uint dwStreamIndex, ref Guid guidService, ref Guid riid, out IntPtr ppvObject);
-        [PreserveSig] int GetPresentationAttribute(uint dwStreamIndex, ref Guid guidAttributeId, out PropVariant pvarAttribute);
+        [PreserveSig] int GetPresentationAttribute(uint dwStreamIndex, ref Guid guidAttributeId, IntPtr pvarAttribute);
     }
 
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555")]
     private interface IMFMediaType
     {
-        [PreserveSig] int GetItem(ref Guid guidKey, out PropVariant pValue);
+        [PreserveSig] int GetItem(ref Guid guidKey, IntPtr pValue);
         [PreserveSig] int GetItemType(ref Guid guidKey, out int pType);
-        [PreserveSig] int CompareItem(ref Guid guidKey, ref PropVariant Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+        [PreserveSig] int CompareItem(ref Guid guidKey, IntPtr Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int Compare(IntPtr pTheirs, int MatchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int GetUINT32(ref Guid guidKey, out uint punValue);
         [PreserveSig] int GetUINT64(ref Guid guidKey, out ulong punValue);
@@ -1445,7 +1470,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int GetBlob(ref Guid guidKey, [Out, MarshalAs(UnmanagedType.LPArray)] byte[] pBuf, uint cbBufSize, out uint pcbBlobSize);
         [PreserveSig] int GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
         [PreserveSig] int GetUnknown(ref Guid guidKey, ref Guid riid, out IntPtr ppv);
-        [PreserveSig] int SetItem(ref Guid guidKey, ref PropVariant Value);
+        [PreserveSig] int SetItem(ref Guid guidKey, IntPtr Value);
         [PreserveSig] int DeleteItem(ref Guid guidKey);
         [PreserveSig] int DeleteAllItems();
         [PreserveSig] int SetUINT32(ref Guid guidKey, uint unValue);
@@ -1458,16 +1483,16 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int LockStore();
         [PreserveSig] int UnlockStore();
         [PreserveSig] int GetCount(out uint pcItems);
-        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, out PropVariant pValue);
+        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
         [PreserveSig] int CopyAllItems(IntPtr pDest);
     }
 
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("c40a00f2-b93a-4d80-ae8c-5a1c634f58e4")]
     private interface IMFSample
     {
-        [PreserveSig] int GetItem(ref Guid guidKey, out PropVariant pValue);
+        [PreserveSig] int GetItem(ref Guid guidKey, IntPtr pValue);
         [PreserveSig] int GetItemType(ref Guid guidKey, out int pType);
-        [PreserveSig] int CompareItem(ref Guid guidKey, ref PropVariant Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
+        [PreserveSig] int CompareItem(ref Guid guidKey, IntPtr Value, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int Compare(IntPtr pTheirs, int MatchType, [MarshalAs(UnmanagedType.Bool)] out bool pbResult);
         [PreserveSig] int GetUINT32(ref Guid guidKey, out uint punValue);
         [PreserveSig] int GetUINT64(ref Guid guidKey, out ulong punValue);
@@ -1480,7 +1505,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int GetBlob(ref Guid guidKey, [Out, MarshalAs(UnmanagedType.LPArray)] byte[] pBuf, uint cbBufSize, out uint pcbBlobSize);
         [PreserveSig] int GetAllocatedBlob(ref Guid guidKey, out IntPtr ppBuf, out uint pcbSize);
         [PreserveSig] int GetUnknown(ref Guid guidKey, ref Guid riid, out IntPtr ppv);
-        [PreserveSig] int SetItem(ref Guid guidKey, ref PropVariant Value);
+        [PreserveSig] int SetItem(ref Guid guidKey, IntPtr Value);
         [PreserveSig] int DeleteItem(ref Guid guidKey);
         [PreserveSig] int DeleteAllItems();
         [PreserveSig] int SetUINT32(ref Guid guidKey, uint unValue);
@@ -1493,7 +1518,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int LockStore();
         [PreserveSig] int UnlockStore();
         [PreserveSig] int GetCount(out uint pcItems);
-        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, out PropVariant pValue);
+        [PreserveSig] int GetItemByIndex(uint unIndex, out Guid pguidKey, IntPtr pValue);
         [PreserveSig] int CopyAllItems(IntPtr pDest);
         [PreserveSig] int GetSampleFlags(out uint pdwSampleFlags);
         [PreserveSig] int SetSampleFlags(uint dwSampleFlags);
@@ -1514,18 +1539,6 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
         [PreserveSig] int GetCurrentLength(out int pcbCurrentLength);
         [PreserveSig] int SetCurrentLength(int cbCurrentLength);
         [PreserveSig] int GetMaxLength(out int pcbMaxLength);
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct PropVariant
-    {
-        [FieldOffset(0)] public ushort vt;
-        [FieldOffset(2)] public ushort wReserved1;
-        [FieldOffset(4)] public ushort wReserved2;
-        [FieldOffset(6)] public ushort wReserved3;
-        [FieldOffset(8)] public long hVal;
-        [FieldOffset(8)] public ulong uhVal;
-        [FieldOffset(8)] public IntPtr pValue;
     }
 
     #endregion
