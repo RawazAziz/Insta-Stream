@@ -2,7 +2,7 @@
   <img src="src/InstaStream.UI/Assets/instastream-logo.png" width="120" alt="Insta Stream Logo" />
 </p>
 
-<h1 align="center">Insta Stream 1.0</h1>
+<h1 align="center">Insta Stream  </h1>
 
 <p align="center">
   An <strong>InstaPlayout alternative</strong> — Windows WPF broadcast playout, live input switching, SkiaSharp CG graphics, and LAN remote control console built on .NET 8.
