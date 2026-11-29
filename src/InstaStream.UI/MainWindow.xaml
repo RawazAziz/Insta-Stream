@@ -104,6 +104,8 @@
                     <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Settings" Command="{Binding OpenSettingsCommand}"/>
 
                     <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Help">
+                        <MenuItem x:Name="CheckUpdatesMenuItem" Header="Check for Updates..." Click="HelpCheckUpdatesMenuItem_Click"/>
+                        <Separator/>
                         <MenuItem Header="Keyboard Shortcuts" Click="HelpShortcutsMenuItem_Click"/>
                         <MenuItem Header="About Insta Stream" Click="HelpAboutMenuItem_Click"/>
                     </MenuItem>

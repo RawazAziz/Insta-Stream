@@ -42,6 +42,7 @@ public partial class App : Application
                 {
                     services.AddInstaStreamData();
                     services.AddInstaStreamEngine();
+                    services.AddSingleton<InstaStream.UI.Services.AppUpdateService>();
                     services.AddSingleton<MainWindowViewModel>();
                     services.AddSingleton<MainWindow>();
                 })
@@ -150,6 +151,7 @@ public partial class App : Application
             vm.RefreshOutputStatuses();
 
             mainWindow.Show();
+            mainWindow.ScheduleBackgroundUpdateCheck();
         }
         catch (Exception ex)
         {

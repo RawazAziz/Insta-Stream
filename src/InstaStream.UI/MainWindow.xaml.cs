@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using InstaStream.Engine.Services;
+using InstaStream.UI.Services;
 using InstaStream.UI.ViewModels;
 
 namespace InstaStream.UI;
@@ -10,18 +11,29 @@ namespace InstaStream.UI;
 public partial class MainWindow : Window
 {
     private readonly HotkeyService? _hotkeyService;
+    private readonly AppUpdateService _updateService;
+    private UpdatePromptWindow? _activeUpdateWindow;
+    private string? _dismissedUpdateTag;
+    private bool _isCheckingUpdates;
 
     public MainWindow()
     {
         InitializeComponent();
+        _updateService = new AppUpdateService();
         DataContextChanged += (_, ev) => RundownContextMenu.DataContext = ev.NewValue;
     }
 
-    public MainWindow(MainWindowViewModel viewModel, HotkeyService? hotkeyService = null) : this()
+    public MainWindow(
+        MainWindowViewModel viewModel,
+        HotkeyService? hotkeyService = null,
+        AppUpdateService? updateService = null)
     {
+        InitializeComponent();
+        _hotkeyService = hotkeyService;
+        _updateService = updateService ?? new AppUpdateService();
         DataContext = viewModel;
         RundownContextMenu.DataContext = viewModel;
-        _hotkeyService = hotkeyService;
+        DataContextChanged += (_, ev) => RundownContextMenu.DataContext = ev.NewValue;
     }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -454,7 +466,7 @@ public partial class MainWindow : Window
         versionBadge.SetResourceReference(Border.BorderBrushProperty, "StudioClockBorderBrush");
         versionBadge.Child = new TextBlock
         {
-            Text = "Version 1.0",
+            Text = $"Version {AppUpdateService.GetInstalledDisplayVersion()}",
             FontSize = 10.5,
             FontWeight = FontWeights.Bold,
             Foreground = System.Windows.Media.Brushes.White
@@ -557,7 +569,7 @@ public partial class MainWindow : Window
 
         var aboutWin = new Window
         {
-            Title = "About Insta Stream - Version 1.0",
+            Title = $"About Insta Stream - Version {AppUpdateService.GetInstalledDisplayVersion()}",
             Icon = System.Windows.Media.Imaging.BitmapFrame.Create(iconUri),
             Width = 500,
             SizeToContent = SizeToContent.Height,
@@ -569,6 +581,115 @@ public partial class MainWindow : Window
         aboutWin.SetResourceReference(ForegroundProperty, "StudioTextPrimaryBrush");
         okBtn.Click += (_, _) => aboutWin.Close();
         return aboutWin;
+    }
+
+    public void ScheduleBackgroundUpdateCheck()
+    {
+        _ = CheckForUpdatesOnStartupAsync();
+    }
+
+    private async Task CheckForUpdatesOnStartupAsync()
+    {
+        try
+        {
+            await Task.Delay(2500).ConfigureAwait(false);
+            var result = await _updateService.CheckForUpdateAsync().ConfigureAwait(false);
+            if (!result.UpdateAvailable) return;
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!IsLoaded ||
+                    string.Equals(_dismissedUpdateTag, result.TagName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (DataContext is MainWindowViewModel vm)
+                {
+                    vm.StatusText = $"Update available: Insta Stream v{AppUpdateService.GetInstalledDisplayVersion(result.LatestVersion)}";
+                }
+                ShowUpdatePrompt(result, modal: false);
+            });
+        }
+        catch
+        {
+            // Background startup update check must stay silent when offline
+        }
+    }
+
+    private async void HelpCheckUpdatesMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isCheckingUpdates)
+        {
+            if (_activeUpdateWindow != null) _activeUpdateWindow.Activate();
+            return;
+        }
+
+        _isCheckingUpdates = true;
+        CheckUpdatesMenuItem.IsEnabled = false;
+        CheckUpdatesMenuItem.Header = "Checking for Updates...";
+
+        try
+        {
+            var result = await _updateService.CheckForUpdateAsync();
+            if (result.UpdateAvailable)
+            {
+                ShowUpdatePrompt(result, modal: true);
+            }
+            else
+            {
+                string installed = AppUpdateService.GetInstalledDisplayVersion(result.CurrentVersion);
+                string latest = AppUpdateService.GetInstalledDisplayVersion(result.LatestVersion);
+                MessageBox.Show(
+                    this,
+                    $"Insta Stream is up to date.\n\nInstalled version: v{installed}\nLatest GitHub release: v{latest}",
+                    "Check for Updates",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                $"Could not check for updates right now.\n\n{ex.Message}",
+                "Check for Updates",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        finally
+        {
+            CheckUpdatesMenuItem.Header = "Check for Updates...";
+            CheckUpdatesMenuItem.IsEnabled = true;
+            _isCheckingUpdates = false;
+        }
+    }
+
+    private void ShowUpdatePrompt(AppUpdateInfo info, bool modal)
+    {
+        if (_activeUpdateWindow != null)
+        {
+            _activeUpdateWindow.Activate();
+            return;
+        }
+
+        var win = new UpdatePromptWindow(_updateService, info, DataContext as MainWindowViewModel);
+        if (IsVisible) win.Owner = this;
+        win.Closed += (_, _) =>
+        {
+            _dismissedUpdateTag = info.TagName;
+            _activeUpdateWindow = null;
+        };
+        _activeUpdateWindow = win;
+
+        if (modal)
+        {
+            win.ShowDialog();
+        }
+        else
+        {
+            win.Show();
+        }
     }
 
     private void HelpAboutMenuItem_Click(object sender, RoutedEventArgs e)

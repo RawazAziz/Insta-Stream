@@ -56,9 +56,12 @@ if (-not $iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found. Install via: winget install -e --id JRSoftware.InnoSetup"
 }
 
+$issPath = Join-Path $PSScriptRoot "InstaStream.iss"
 Write-Host "==> Compiling Windows Setup Installer via $iscc..."
-& $iscc (Join-Path $PSScriptRoot "InstaStream.iss")
+& $iscc $issPath
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
 
-$outExe = Join-Path $PSScriptRoot "output\InstaStreamSetup-1.0.0-x64.exe"
+$issContent = Get-Content $issPath -Raw
+$outBase = if ($issContent -match 'OutputBaseFilename=([^\r\n]+)') { $matches[1].Trim() } else { "InstaStreamSetup-1.0.1-x64" }
+$outExe = Join-Path $PSScriptRoot "output\$outBase.exe"
 Write-Host "==> Built installer: $outExe ($(([math]::Round((Get-Item $outExe).Length / 1MB, 1))) MB)"
