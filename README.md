@@ -8,6 +8,16 @@
   An <strong>InstaPlayout alternative</strong> — Windows WPF broadcast playout, live input switching, SkiaSharp CG graphics, and LAN remote control console built on .NET 8.
 </p>
 
+<p align="center">
+  <a href="https://github.com/RawazAziz/Insta-Stream/blob/master/promo/InstaStream_Promo_16x9_60s.mp4">
+    <img src="promo/InstaStream_Promo_Preview.gif" width="800" alt="Insta Stream 60s Promo Video Preview" />
+  </a>
+  <br />
+  <sub>
+    <a href="https://github.com/RawazAziz/Insta-Stream/blob/master/promo/InstaStream_Promo_16x9_60s.mp4">▶ Watch Full 60s Promo Video (1080p60 with Audio)</a>
+  </sub>
+</p>
+
 ---
 
 ## Features
