@@ -71,7 +71,16 @@ dotnet run --project src/InstaStream.UI
 .\installer\build-installer.ps1
 ```
 
-Outputs a self-contained x64 Windows installer to `installer/output/InstaStreamSetup-1.0.4-x64.exe` (bundling `.NET 8`, `ffmpeg.exe` when present, and Microsoft VC++ Redistributable verification).
+Outputs a self-contained x64 Windows installer to `installer/output/InstaStreamSetup-1.0.5-x64.exe` (bundling `.NET 8`, `ffmpeg.exe` when present, and Microsoft VC++ Redistributable verification).
+
+## License
+
+Copyright © 2026 **Rawaz** ([rawazaziz8@gmail.com](mailto:rawazaziz8@gmail.com)). All rights reserved.
+
+- **Permitted Use:** Licensed strictly for **individual, personal, non-commercial use**.
+- **Prohibited Without Commercial License:** Corporations, companies, broadcast stations, studios, and commercial/organizational deployments are **not** covered and require a separate written license from **Rawaz**.
+
+See [LICENSE.txt](LICENSE.txt) for full terms and third-party notices (`.NET 8`, `SkiaSharp`, `NAudio`, `FFmpeg`, `NDI`).
 
 ## Author & Support
 

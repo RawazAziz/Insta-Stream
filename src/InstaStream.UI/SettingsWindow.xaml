@@ -26,6 +26,24 @@
                         <TextBlock Text="Console Appearance Theme (Classic Studio, Dark, Blue)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
                         <ComboBox x:Name="ThemeBox" Margin="0,4,0,10" SelectionChanged="ThemeBox_SelectionChanged"/>
 
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock DockPanel.Dock="Left" Text="Playlist Font Size (Rundown Rows &amp; Headers)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11" VerticalAlignment="Center"/>
+                            <TextBlock DockPanel.Dock="Right" x:Name="PlaylistFontSizeValueText" Text="11 pt (Default)" Foreground="#7AB8F5" FontFamily="Consolas" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Slider Grid.Column="0" x:Name="PlaylistFontSizeSlider"
+                                    Minimum="9" Maximum="24" TickFrequency="1" IsSnapToTickEnabled="True"
+                                    SmallChange="1" LargeChange="2" VerticalAlignment="Center"
+                                    ValueChanged="PlaylistFontSizeSlider_ValueChanged"/>
+                            <Button Grid.Column="1" Style="{StaticResource StudioButton}" Content="RESET"
+                                    Click="ResetPlaylistFontSize_Click" Padding="10,4" Margin="8,0,0,0"
+                                    ToolTip="Reset playlist font size back to default (11 pt)"/>
+                        </Grid>
+
                         <TextBlock Text="Output Canvas Video Format (Normalized for vMix / NDI)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
                         <ComboBox x:Name="VideoModeBox" Margin="0,4,0,10"/>
 
@@ -61,6 +79,7 @@
                         <TextBlock Text="Stream Key (Stored encrypted via Windows DPAPI)" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="11"/>
                         <PasswordBox x:Name="StreamKeyBox" Margin="0,4,0,6"/>
                         <TextBlock x:Name="StreamKeyStatusText" Text="" Foreground="#6BE39A" FontSize="10.5"/>
+                        <TextBlock Text="Note: Saved for future RTMP/SRT push output (live broadcast uses NDI &amp; Fullscreen Screen)." Foreground="#6C7585" FontSize="10.5" FontStyle="Italic" Margin="0,4,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
 

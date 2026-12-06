@@ -1,7 +1,12 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using InstaStream.Core.Domain;
 using InstaStream.Engine.Services;
 using InstaStream.UI.Services;
 using InstaStream.UI.ViewModels;
@@ -15,12 +20,36 @@ public partial class MainWindow : Window
     private UpdatePromptWindow? _activeUpdateWindow;
     private string? _dismissedUpdateTag;
     private bool _isCheckingUpdates;
+    private MainWindowViewModel? _wiredVm;
+    private readonly Dictionary<string, double> _customColumnWidths = new(StringComparer.Ordinal);
+    private bool _suppressColumnLayoutSave;
+    private CancellationTokenSource? _columnSaveDebounceCts;
+    private DependencyPropertyDescriptor? _columnWidthDescriptor;
+
+    public Action<Dictionary<string, double>, Dictionary<string, int>>? ColumnLayoutChanged { get; set; }
+
+    private static readonly (int Index, double BaseWidth)[] RundownCompactColumnWidths =
+    {
+        (0, 40),  // No.
+        (1, 76),  // Start Time
+        (2, 72),  // End Time
+        (4, 74),  // Trim
+        (5, 70),  // Duration
+        (6, 56),  // Audio
+        (7, 56),  // Trans
+        (8, 78)   // CG
+    };
 
     public MainWindow()
     {
         InitializeComponent();
         _updateService = new AppUpdateService();
-        DataContextChanged += (_, ev) => RundownContextMenu.DataContext = ev.NewValue;
+        DataContextChanged += (_, ev) =>
+        {
+            RundownContextMenu.DataContext = ev.NewValue;
+            WireViewModel(ev.NewValue as MainWindowViewModel);
+        };
+        InitializePlaylistTypography();
     }
 
     public MainWindow(
@@ -33,7 +62,293 @@ public partial class MainWindow : Window
         _updateService = updateService ?? new AppUpdateService();
         DataContext = viewModel;
         RundownContextMenu.DataContext = viewModel;
-        DataContextChanged += (_, ev) => RundownContextMenu.DataContext = ev.NewValue;
+        DataContextChanged += (_, ev) =>
+        {
+            RundownContextMenu.DataContext = ev.NewValue;
+            WireViewModel(ev.NewValue as MainWindowViewModel);
+        };
+        WireViewModel(viewModel);
+        InitializePlaylistTypography();
+    }
+
+    private void WireViewModel(MainWindowViewModel? vm)
+    {
+        if (ReferenceEquals(_wiredVm, vm)) return;
+        if (_wiredVm != null)
+        {
+            _wiredVm.FollowOnAirRequested -= OnFollowOnAirRequested;
+        }
+        _wiredVm = vm;
+        if (_wiredVm != null)
+        {
+            _wiredVm.FollowOnAirRequested += OnFollowOnAirRequested;
+        }
+    }
+
+    private void OnFollowOnAirRequested(object? sender, PlaylistItemViewModel itemVm)
+    {
+        void ScrollIfPresent()
+        {
+            if (RundownGrid != null && RundownGrid.Items.Contains(itemVm))
+            {
+                RundownGrid.ScrollIntoView(itemVm);
+            }
+        }
+
+        if (Dispatcher.CheckAccess())
+            ScrollIfPresent();
+        else
+            Dispatcher.BeginInvoke((Action)ScrollIfPresent);
+    }
+
+    private void InitializePlaylistTypography()
+    {
+        ApplyPlaylistColumnWidths(AppThemeManager.CurrentPlaylistFontSize);
+        RefreshHotkeyToolTips();
+        AppThemeManager.PlaylistFontSizeChanged += OnPlaylistFontSizeChanged;
+
+        _columnWidthDescriptor = DependencyPropertyDescriptor.FromProperty(DataGridColumn.WidthProperty, typeof(DataGridColumn));
+        if (_columnWidthDescriptor != null && RundownGrid?.Columns != null)
+        {
+            foreach (var col in RundownGrid.Columns)
+            {
+                _columnWidthDescriptor.AddValueChanged(col, OnRundownColumnWidthChanged);
+            }
+        }
+
+        Closed += (_, _) =>
+        {
+            AppThemeManager.PlaylistFontSizeChanged -= OnPlaylistFontSizeChanged;
+            if (_wiredVm != null)
+            {
+                _wiredVm.FollowOnAirRequested -= OnFollowOnAirRequested;
+                _wiredVm = null;
+            }
+            if (_columnWidthDescriptor != null && RundownGrid?.Columns != null)
+            {
+                foreach (var col in RundownGrid.Columns)
+                {
+                    _columnWidthDescriptor.RemoveValueChanged(col, OnRundownColumnWidthChanged);
+                }
+            }
+            _columnSaveDebounceCts?.Cancel();
+            _columnSaveDebounceCts?.Dispose();
+            _columnSaveDebounceCts = null;
+        };
+    }
+
+    private void OnPlaylistFontSizeChanged(double fontSize)
+    {
+        if (Dispatcher.CheckAccess())
+        {
+            ApplyPlaylistColumnWidths(fontSize);
+        }
+        else
+        {
+            Dispatcher.BeginInvoke(() => ApplyPlaylistColumnWidths(fontSize));
+        }
+    }
+
+    private void ApplyPlaylistColumnWidths(double fontSize)
+    {
+        if (RundownGrid?.Columns == null || RundownGrid.Columns.Count == 0)
+            return;
+
+        _suppressColumnLayoutSave = true;
+        try
+        {
+            double scale = Math.Max(1.0, fontSize / AppThemeManager.DefaultPlaylistFontSize);
+            foreach (var (index, baseWidth) in RundownCompactColumnWidths)
+            {
+                if (index >= 0 && index < RundownGrid.Columns.Count)
+                {
+                    var col = RundownGrid.Columns[index];
+                    double scaledWidth = Math.Ceiling(baseWidth * scale);
+                    string header = col.Header?.ToString() ?? string.Empty;
+                    double targetWidth = _customColumnWidths.TryGetValue(header, out double custom)
+                        ? Math.Max(custom, scaledWidth)
+                        : scaledWidth;
+                    col.Width = new DataGridLength(targetWidth);
+                }
+            }
+            RundownGrid.UpdateLayout();
+        }
+        finally
+        {
+            _suppressColumnLayoutSave = false;
+        }
+    }
+
+    public void ApplySavedColumnLayout(AppPreferences prefs)
+    {
+        if (prefs == null || RundownGrid?.Columns == null || RundownGrid.Columns.Count == 0)
+            return;
+
+        _suppressColumnLayoutSave = true;
+        try
+        {
+            _customColumnWidths.Clear();
+            if (prefs.RundownColumnWidths != null)
+            {
+                foreach (var kv in prefs.RundownColumnWidths)
+                {
+                    if (double.IsFinite(kv.Value) && kv.Value >= 24 && kv.Value <= 2000)
+                    {
+                        _customColumnWidths[kv.Key] = kv.Value;
+                    }
+                }
+            }
+
+            foreach (var col in RundownGrid.Columns)
+            {
+                string header = col.Header?.ToString() ?? string.Empty;
+                if (_customColumnWidths.TryGetValue(header, out double savedW))
+                {
+                    col.Width = new DataGridLength(savedW);
+                }
+            }
+
+            ApplyPlaylistColumnWidths(AppThemeManager.CurrentPlaylistFontSize);
+
+            if (prefs.RundownColumnDisplayIndices != null && prefs.RundownColumnDisplayIndices.Count > 0)
+            {
+                var ordered = RundownGrid.Columns
+                    .Select((col, origIdx) => (
+                        Col: col,
+                        Target: prefs.RundownColumnDisplayIndices.TryGetValue(col.Header?.ToString() ?? string.Empty, out int savedIdx)
+                            ? savedIdx
+                            : origIdx,
+                        Orig: origIdx))
+                    .OrderBy(x => x.Target)
+                    .ThenBy(x => x.Orig)
+                    .ToList();
+
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    ordered[i].Col.DisplayIndex = i;
+                }
+            }
+        }
+        finally
+        {
+            _suppressColumnLayoutSave = false;
+        }
+    }
+
+    private void OnRundownColumnWidthChanged(object? sender, EventArgs e)
+    {
+        if (_suppressColumnLayoutSave) return;
+        ScheduleColumnLayoutSave();
+    }
+
+    private void RundownGrid_ColumnReordered(object? sender, DataGridColumnEventArgs e)
+    {
+        if (_suppressColumnLayoutSave) return;
+        ScheduleColumnLayoutSave();
+    }
+
+    private void ScheduleColumnLayoutSave()
+    {
+        _columnSaveDebounceCts?.Cancel();
+        _columnSaveDebounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _columnSaveDebounceCts = cts;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(300, cts.Token).ConfigureAwait(false);
+                if (cts.Token.IsCancellationRequested) return;
+                await Dispatcher.InvokeAsync(CaptureAndNotifyColumnLayout);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("MainWindow", "Failed saving rundown column layout.", ex);
+            }
+        }, cts.Token);
+    }
+
+    private void CaptureAndNotifyColumnLayout()
+    {
+        if (RundownGrid?.Columns == null || RundownGrid.Columns.Count == 0) return;
+
+        var widths = new Dictionary<string, double>(StringComparer.Ordinal);
+        var indices = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        _customColumnWidths.Clear();
+        foreach (var col in RundownGrid.Columns)
+        {
+            string header = col.Header?.ToString() ?? string.Empty;
+            if (string.IsNullOrEmpty(header)) continue;
+
+            indices[header] = col.DisplayIndex;
+            if (!col.Width.IsStar && col.ActualWidth >= 24)
+            {
+                double w = Math.Round(col.ActualWidth, 1);
+                widths[header] = w;
+                _customColumnWidths[header] = w;
+            }
+        }
+
+        ColumnLayoutChanged?.Invoke(widths, indices);
+    }
+
+    private void ResetColumnsMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (RundownGrid?.Columns == null) return;
+        _suppressColumnLayoutSave = true;
+        try
+        {
+            _customColumnWidths.Clear();
+            for (int i = 0; i < RundownGrid.Columns.Count; i++)
+            {
+                RundownGrid.Columns[i].DisplayIndex = i;
+            }
+            if (RundownGrid.Columns.Count > 10)
+            {
+                RundownGrid.Columns[3].Width = new DataGridLength(1, DataGridLengthUnitType.Star);
+                RundownGrid.Columns[9].Width = new DataGridLength(265);
+                RundownGrid.Columns[10].Width = new DataGridLength(230);
+            }
+        }
+        finally
+        {
+            _suppressColumnLayoutSave = false;
+        }
+
+        ApplyPlaylistColumnWidths(AppThemeManager.CurrentPlaylistFontSize);
+        ColumnLayoutChanged?.Invoke(new Dictionary<string, double>(), new Dictionary<string, int>());
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.StatusText = "Reset rundown column widths and order to defaults.";
+        }
+    }
+
+    public void RefreshHotkeyToolTips()
+    {
+        if (_hotkeyService == null) return;
+        var map = _hotkeyService.GetRegisteredHotkeys()
+            .ToDictionary(k => k.Action, k => HotkeyService.FormatGesture(k.Gesture), StringComparer.OrdinalIgnoreCase);
+
+        string KeyOr(string action, string fallback)
+            => map.TryGetValue(action, out var g) && !string.IsNullOrWhiteSpace(g) ? g : fallback;
+
+        if (PlayTransportBtn != null)
+            PlayTransportBtn.ToolTip = $"Play / Resume On-Air ({KeyOr("Play", "F5")} / {KeyOr("PlayPause", "Space")})";
+        if (PauseTransportBtn != null)
+            PauseTransportBtn.ToolTip = $"Pause / Resume On-Air ({KeyOr("PlayPause", "Space")})";
+        if (CueTransportBtn != null)
+            CueTransportBtn.ToolTip = $"Cue selected clip on PGM & hold Frame 0 ({KeyOr("Cue", "F6")})";
+        if (StopTransportBtn != null)
+            StopTransportBtn.ToolTip = $"Stop Output & Preserve Queue ({KeyOr("Stop", "F7")})";
+        if (NextTransportBtn != null)
+            NextTransportBtn.ToolTip = $"Advance to Next Clip ({KeyOr("Next", "F8")})";
+        if (MarkInToolbarBtn != null)
+            MarkInToolbarBtn.ToolTip = $"Mark In at active playhead ({KeyOr("MarkIn", "[")})";
+        if (MarkOutToolbarBtn != null)
+            MarkOutToolbarBtn.ToolTip = $"Mark Out at active playhead ({KeyOr("MarkOut", "]")})";
     }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -65,6 +380,14 @@ public partial class MainWindow : Window
                         return;
                     case Key.D:
                         _ = DuplicateAndSelectAsync(vm);
+                        e.Handled = true;
+                        return;
+                    case Key.O:
+                        if (vm.AddMediaCommand.CanExecute(null)) vm.AddMediaCommand.Execute(null);
+                        e.Handled = true;
+                        return;
+                    case Key.S:
+                        if (vm.SavePlaylistCommand.CanExecute(null)) vm.SavePlaylistCommand.Execute(null);
                         e.Handled = true;
                         return;
                 }
@@ -122,7 +445,15 @@ public partial class MainWindow : Window
         if (DataContext is MainWindowViewModel vm && sender is Slider slider)
         {
             vm.IsUserSeeking = false;
-            await vm.SeekToSecondsAsync(slider.Value);
+            try
+            {
+                await vm.SeekToSecondsAsync(slider.Value);
+            }
+            catch (Exception ex)
+            {
+                InstaStream.Core.Domain.AppLog.Warn("MainWindow", "Failed seeking program slider.", ex);
+                vm.StatusText = $"Seek warning: {ex.Message}";
+            }
         }
     }
 
@@ -147,7 +478,15 @@ public partial class MainWindow : Window
         if (DataContext is MainWindowViewModel vm && sender is Slider slider)
         {
             vm.IsUserSeekingPvw = false;
-            await vm.SeekPvwToSecondsAsync(slider.Value);
+            try
+            {
+                await vm.SeekPvwToSecondsAsync(slider.Value);
+            }
+            catch (Exception ex)
+            {
+                InstaStream.Core.Domain.AppLog.Warn("MainWindow", "Failed seeking preview slider.", ex);
+                vm.StatusText = $"Preview seek warning: {ex.Message}";
+            }
         }
     }
 
@@ -454,19 +793,60 @@ public partial class MainWindow : Window
         Close();
     }
 
+    private void HelpOpenLogsMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(AppLog.LogDirectory);
+            Process.Start(new ProcessStartInfo(AppLog.LogDirectory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("MainWindow", "Unable to open logs folder.", ex);
+            MessageBox.Show(
+                this,
+                $"Could not open diagnostic logs folder:\n{AppLog.LogDirectory}\n\n{ex.Message}",
+                "Diagnostic Logs",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
     private void HelpShortcutsMenuItem_Click(object sender, RoutedEventArgs e)
     {
+        var sb = new StringBuilder();
+        sb.AppendLine("Broadcast & Rundown Shortcuts:");
+        sb.AppendLine();
+
+        if (_hotkeyService != null)
+        {
+            foreach (var (action, gesture) in _hotkeyService.GetRegisteredHotkeys())
+            {
+                sb.AppendLine($"  {HotkeyService.FormatGesture(gesture),-16} : {action}");
+            }
+            sb.AppendLine();
+        }
+        else
+        {
+            sb.AppendLine("  F5 / Space       : Play / Pause On-Air");
+            sb.AppendLine("  F6               : Cue Selected Clip & Hold Frame");
+            sb.AppendLine("  F7               : Stop Output (Keep Queue)");
+            sb.AppendLine("  F8               : Next Clip");
+            sb.AppendLine("  M                : Mute / Unmute Audio");
+            sb.AppendLine("  [ / ]            : Mark In / Mark Out");
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("  Ctrl+O           : Add Video / Media");
+        sb.AppendLine("  Ctrl+S           : Save Active Playlist");
+        sb.AppendLine("  Ctrl+C / Ctrl+X  : Copy / Cut Selected Clip(s)");
+        sb.AppendLine("  Ctrl+V / Ctrl+D  : Paste Below / Duplicate Clip(s)");
+        sb.AppendLine("  Del              : Remove Selected Clip(s)");
+        sb.AppendLine("  Right-Click Jump : Cue & Play Row Immediately");
+
         MessageBox.Show(
             this,
-            "Keyboard Shortcuts:\n\n" +
-            "  F5 / Space   : Play / Pause On-Air\n" +
-            "  F6           : Cue Selected Clip & Hold Frame\n" +
-            "  F7           : Stop Output (Keep Queue)\n" +
-            "  F8               : Next Clip\n" +
-            "  Ctrl+C / Ctrl+X  : Copy / Cut Selected Clip(s)\n" +
-            "  Ctrl+V / Ctrl+D  : Paste Below / Duplicate Clip(s)\n" +
-            "  Del              : Remove Selected Clip(s)\n" +
-            "  Right-Click Jump : Cue & Play Row Immediately",
+            sb.ToString(),
             "Keyboard Shortcuts - Insta Stream",
             MessageBoxButton.OK,
             MessageBoxImage.Information);
@@ -555,6 +935,16 @@ public partial class MainWindow : Window
         };
         madeWithText.SetResourceReference(ForegroundProperty, "StudioTextPrimaryBrush");
         creditsPanel.Children.Add(madeWithText);
+
+        var licenseText = new TextBlock
+        {
+            Text = "License: Personal / Individual Non-Commercial Use Only (© 2026 Rawaz). Commercial or corporate use requires a separate license.",
+            FontSize = 10.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        licenseText.SetResourceReference(ForegroundProperty, "StudioTextMutedBrush");
+        creditsPanel.Children.Add(licenseText);
 
         var emailLink = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("rawazaziz8@gmail.com"))
         {

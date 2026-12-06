@@ -16,6 +16,10 @@ public sealed class AppPreferences
     public AspectRatioMode DefaultAspectRatioMode { get; set; } = AspectRatioMode.Letterbox;
     public bool AutoFillEnabled { get; set; } = false;
     public string? SelectedFillerPlaylistName { get; set; }
+    public double PlaylistFontSize { get; set; } = 11.0;
+    public bool FollowOnAirRow { get; set; } = true;
+    public Dictionary<string, double> RundownColumnWidths { get; set; } = new();
+    public Dictionary<string, int> RundownColumnDisplayIndices { get; set; } = new();
 }
 
 /// <summary>
@@ -55,6 +59,12 @@ public sealed class AppPreferencesStore
 
             if (loaded.WebRemotePort is < 1024 or > 65535)
                 loaded.WebRemotePort = 5080;
+
+            if (double.IsNaN(loaded.PlaylistFontSize) || double.IsInfinity(loaded.PlaylistFontSize) || loaded.PlaylistFontSize is < 9.0 or > 24.0)
+                loaded.PlaylistFontSize = 11.0;
+
+            loaded.RundownColumnWidths ??= new Dictionary<string, double>();
+            loaded.RundownColumnDisplayIndices ??= new Dictionary<string, int>();
 
             return loaded;
         }

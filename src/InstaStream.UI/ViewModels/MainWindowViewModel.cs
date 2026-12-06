@@ -48,6 +48,10 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly DispatcherTimer? _wallClockTimer;
     private readonly string _jinglesPath;
     private readonly SemaphoreSlim _pvwGate = new(1, 1);
+    private readonly SemaphoreSlim _persistGate = new(1, 1);
+    private CancellationTokenSource? _saveDebounceCts;
+    private volatile bool _hasPendingPlaylistSave;
+    private Guid _lastFollowedItemId = Guid.Empty;
     private IMediaDecoder? _pvwDecoder;
     private PlaylistItemViewModel? _pvwPlaylistItemVm;
 
@@ -240,7 +244,29 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty] private string _operatorLockLabel = "UNLOCKED";
     [ObservableProperty] private DeckLinkVideoMode _selectedOutputVideoMode = DeckLinkVideoMode.HD1080p25;
 
+    // Follow On-Air Row & Non-Blocking Batch Scan Progress
+    [ObservableProperty] private bool _followOnAirRow = true;
+    [ObservableProperty] private bool _isScanningBatch = false;
+    [ObservableProperty] private int _batchScanProgressPercent = 0;
+    [ObservableProperty] private string _batchScanLabel = string.Empty;
+
+    partial void OnFollowOnAirRowChanged(bool value)
+    {
+        FollowOnAirPreferenceChanged?.Invoke(value);
+        if (value)
+        {
+            var activeVm = PlaylistItems.FirstOrDefault(vm => vm.IsPlaying);
+            if (activeVm != null)
+            {
+                _lastFollowedItemId = activeVm.MediaItem.Id;
+                FollowOnAirRequested?.Invoke(this, activeVm);
+            }
+        }
+    }
+
     // Web Remote, Fullscreen, PIN, Live Input & Settings Callbacks
+    public Action<bool>? FollowOnAirPreferenceChanged { get; set; }
+    public event EventHandler<PlaylistItemViewModel>? FollowOnAirRequested;
     public Func<Task>? OpenSettingsRequested { get; set; }
     public Func<DeckLinkVideoMode, Task>? OutputVideoModeChangedRequested { get; set; }
     public Action<bool, int>? FullscreenOutputRequested { get; set; }
@@ -721,7 +747,7 @@ public partial class MainWindowViewModel : ObservableObject
             UpdatePlaylistTotals();
             if (prevTotalDuration > TimeSpan.Zero && _cachedPlaylistTotalDuration != prevTotalDuration)
             {
-                _ = PersistPlaylistSafeAsync();
+                ScheduleDebouncedPlaylistSave();
             }
         }
         else
@@ -847,7 +873,7 @@ public partial class MainWindowViewModel : ObservableObject
         if (_playbackEngine is FFmpegPlaybackEngine eng) eng.LoopPlaylist = value;
         UpdatePredictedAirTimes();
         UpdateNextItem();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
     }
 
     partial void OnLoopClipChanged(bool value)
@@ -858,7 +884,7 @@ public partial class MainWindowViewModel : ObservableObject
     partial void OnAutoPlayNextChanged(bool value)
     {
         if (_playbackEngine is FFmpegPlaybackEngine eng) eng.AutoPlayNext = value;
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
     }
 
     public Action<bool, string?>? AutoFillPreferencesChanged { get; set; }
@@ -969,7 +995,7 @@ public partial class MainWindowViewModel : ObservableObject
     {
         if (_suppressSelectedSync || SelectedItem == null) return;
         SelectedItem.MediaItem.AudioGainDb = Math.Clamp(value, -24.0, 18.0);
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
     }
 
     partial void OnSelectedClipTransitionChanged(TransitionType value)
@@ -977,7 +1003,7 @@ public partial class MainWindowViewModel : ObservableObject
         if (_suppressSelectedSync || SelectedItem == null) return;
         SelectedItem.Transition = value;
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
     }
 
     partial void OnSelectedClipAudioTrackChanged(AudioTrackSelection value)
@@ -985,7 +1011,7 @@ public partial class MainWindowViewModel : ObservableObject
         if (_suppressSelectedSync || SelectedItem == null) return;
         SelectedItem.MediaItem.AudioTrack = value;
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
     }
 
     partial void OnLibrarySearchQueryChanged(string value) => ApplyLibraryFilter();
@@ -1278,6 +1304,7 @@ public partial class MainWindowViewModel : ObservableObject
     private void UpdateActiveMarker()
     {
         int activeIdx = -1;
+        PlaylistItemViewModel? activeVm = null;
         for (int i = 0; i < PlaylistItems.Count; i++)
         {
             var vm = PlaylistItems[i];
@@ -1286,6 +1313,7 @@ public partial class MainWindowViewModel : ObservableObject
             if (vm.IsPlaying && activeIdx < 0)
             {
                 activeIdx = i;
+                activeVm = vm;
             }
         }
 
@@ -1294,6 +1322,16 @@ public partial class MainWindowViewModel : ObservableObject
         {
             var vm = PlaylistItems[i];
             vm.IsPlayed = hasActivePlayback && i < activeIdx && !vm.IsPlaying && !vm.IsCuedNext;
+        }
+
+        if (activeVm == null)
+        {
+            _lastFollowedItemId = Guid.Empty;
+        }
+        else if (FollowOnAirRow && _lastFollowedItemId != activeVm.MediaItem.Id)
+        {
+            _lastFollowedItemId = activeVm.MediaItem.Id;
+            FollowOnAirRequested?.Invoke(this, activeVm);
         }
     }
 
@@ -1491,13 +1529,91 @@ public partial class MainWindowViewModel : ObservableObject
 
     private async Task PersistPlaylistSafeAsync()
     {
+        await FlushPendingPlaylistSaveAsync();
+    }
+
+    private void ScheduleDebouncedPlaylistSave(int delayMs = 350)
+    {
         if (_persistence == null) return;
+
+        _hasPendingPlaylistSave = true;
+        _saveDebounceCts?.Cancel();
+        _saveDebounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _saveDebounceCts = cts;
+
+        _ = DebounceSaveWorkerAsync(cts.Token, delayMs);
+    }
+
+    private async Task DebounceSaveWorkerAsync(CancellationToken token, int delayMs)
+    {
         try
         {
-            var itemsSnapshot = PlaylistItems.Select(vm => vm.ToPlaylistItem()).ToList();
-            await _persistence.SavePlaylistAsync(CurrentPlaylistName, itemsSnapshot, LoopPlaylist, AutoPlayNext);
+            await Task.Delay(delayMs, token);
+            if (!token.IsCancellationRequested)
+            {
+                await FlushPendingPlaylistSaveAsync();
+            }
         }
-        catch { }
+        catch (OperationCanceledException)
+        {
+            // Superseded by newer edit or explicit flush
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("Persistence", "Debounced playlist save failed.", ex);
+        }
+    }
+
+    public async Task FlushPendingPlaylistSaveAsync()
+    {
+        _saveDebounceCts?.Cancel();
+        _saveDebounceCts?.Dispose();
+        _saveDebounceCts = null;
+        _hasPendingPlaylistSave = false;
+
+        if (_persistence == null) return;
+
+        List<PlaylistItem>? itemsSnapshot = null;
+        string playlistName = "Main Rundown";
+        bool loop = false;
+        bool autoPlayNext = true;
+
+        await RunOnUiAsync(() =>
+        {
+            itemsSnapshot = PlaylistItems.Select(vm => vm.ToPlaylistItem()).ToList();
+            playlistName = CurrentPlaylistName;
+            loop = LoopPlaylist;
+            autoPlayNext = AutoPlayNext;
+        }).ConfigureAwait(false);
+
+        if (itemsSnapshot != null)
+        {
+            await SaveSnapshotCoreAsync(playlistName, itemsSnapshot, loop, autoPlayNext).ConfigureAwait(false);
+        }
+    }
+
+    private async Task SaveSnapshotCoreAsync(
+        string playlistName,
+        IReadOnlyList<PlaylistItem> itemsSnapshot,
+        bool loop,
+        bool autoPlayNext)
+    {
+        if (_persistence == null) return;
+
+        await _persistGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _persistence.SavePlaylistAsync(playlistName, itemsSnapshot, loop, autoPlayNext).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("Persistence", "Failed persisting active playlist.", ex);
+        }
+        finally
+        {
+            _persistGate.Release();
+        }
     }
 
     public async Task SaveCurrentPlaylistAsync()
@@ -1768,41 +1884,55 @@ public partial class MainWindowViewModel : ObservableObject
             ? Math.Clamp(insertAtIndex.Value, 0, PlaylistItems.Count)
             : ResolveInsertionIndex();
 
-        foreach (var file in expandedMediaFiles)
+        bool showProgress = expandedMediaFiles.Count > 1;
+        if (showProgress)
         {
-            try
+            IsScanningBatch = true;
+            BatchScanProgressPercent = 0;
+            BatchScanLabel = $"Scanning 0/{expandedMediaFiles.Count}...";
+            StatusText = $"Scanning {expandedMediaFiles.Count} media files...";
+        }
+
+        try
+        {
+            var progress = showProgress
+                ? new Progress<(int Completed, int Total, string FileName)>(p =>
+                {
+                    BatchScanProgressPercent = p.Total > 0 ? (int)Math.Round(p.Completed * 100.0 / p.Total) : 0;
+                    BatchScanLabel = $"Scan {p.Completed}/{p.Total}";
+                    StatusText = $"Scanning ({p.Completed}/{p.Total}): {p.FileName}";
+                })
+                : null;
+
+            IReadOnlyList<MediaItem> scannedItems = _scanner != null
+                ? await _scanner.ScanBatchAsync(expandedMediaFiles, analyzeLoudness: true, progress: progress)
+                : Array.Empty<MediaItem>();
+
+            foreach (var item in scannedItems)
             {
-                using var decoder = _decoderFactory.CreateDecoder(file);
-                var metadata = await decoder.ReadMetadataAsync(file);
-
-                var item = new MediaItem
+                if (item.IsCorrupt)
                 {
-                    Name = Path.GetFileNameWithoutExtension(file),
-                    FilePath = file,
-                    MediaType = GetMediaType(file),
-                    Duration = metadata.Duration,
-                    Width = metadata.Width,
-                    Height = metadata.Height,
-                    FrameRate = metadata.FrameRate,
-                    VideoCodec = metadata.VideoCodec,
-                    AudioCodec = metadata.AudioCodec,
-                    FileSize = metadata.FileSize
-                };
-
-                if (_scanner != null && item.MediaType != MediaType.Image)
-                {
-                    await _scanner.AnalyzeLoudnessAsync(item);
+                    failedCount++;
+                    lastError = $"Failed to import '{item.Name}': {item.ErrorMessage ?? "Unreadable media"}";
+                    continue;
                 }
 
                 var vm = new PlaylistItemViewModel(item, insertIndex);
                 insertIndex = InsertAtCursor(vm, insertIndex);
                 addedCount++;
             }
-            catch (Exception ex)
-            {
-                failedCount++;
-                lastError = $"Failed to import '{Path.GetFileName(file)}': {ex.Message}";
-            }
+        }
+        catch (Exception ex)
+        {
+            failedCount++;
+            lastError = $"Batch import failed: {ex.Message}";
+            AppLog.Warn("Import", "Batch media scan encountered an error.", ex);
+        }
+        finally
+        {
+            IsScanningBatch = false;
+            BatchScanProgressPercent = 0;
+            BatchScanLabel = string.Empty;
         }
 
         ReorderIndices();
@@ -1885,7 +2015,7 @@ public partial class MainWindowViewModel : ObservableObject
         UpdatePlaylistTotals();
         UpdateNextItem();
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
 
         StatusText = "Added SMPTE 75% Color Bars test pattern to queue.";
         UpdatePlaceholder();
@@ -2155,7 +2285,7 @@ public partial class MainWindowViewModel : ObservableObject
         ReorderIndices();
         UpdatePredictedAirTimes();
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         UpdateNextItem();
     }
 
@@ -2176,7 +2306,7 @@ public partial class MainWindowViewModel : ObservableObject
         ReorderIndices();
         UpdatePredictedAirTimes();
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         UpdateNextItem();
     }
 
@@ -2242,7 +2372,7 @@ public partial class MainWindowViewModel : ObservableObject
         ReorderIndices();
         UpdatePredictedAirTimes();
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         UpdateNextItem();
 
         SelectedItem = moved[0];
@@ -2304,7 +2434,7 @@ public partial class MainWindowViewModel : ObservableObject
         UpdateTrimDisplay(item);
         UpdatePlaylistTotals();
         target?.RefreshDisplay();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = $"Set In-Point on '{item.Name}' to {item.InPoint:hh\\:mm\\:ss}.";
     }
 
@@ -2339,7 +2469,7 @@ public partial class MainWindowViewModel : ObservableObject
             UpdatePlaylistTotals();
         }
 
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = FormatTrimStatusMessage(string.Empty, item, continuation);
     }
 
@@ -2354,7 +2484,7 @@ public partial class MainWindowViewModel : ObservableObject
             CurrentItem.HasValidOutPoint = false;
             UpdateTrimDisplay(CurrentItem);
             UpdatePlaylistTotals();
-            _ = PersistPlaylistSafeAsync();
+            ScheduleDebouncedPlaylistSave();
             StatusText = $"Cleared trim points on '{CurrentItem.Name}'.";
             return;
         }
@@ -2369,7 +2499,7 @@ public partial class MainWindowViewModel : ObservableObject
         UpdateTrimDisplay(targets[0].MediaItem);
         UpdatePlaylistTotals();
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = targets.Count == 1
             ? $"Cleared trim points on '{targets[0].MediaItem.Name}'."
             : $"Cleared trim points on {targets.Count} selected clips.";
@@ -3062,7 +3192,7 @@ public partial class MainWindowViewModel : ObservableObject
         target.FixedStartTime = fixedStartTime.HasValue ? NormalizeTimeOfDay(fixedStartTime.Value) : null;
         UpdatePredictedAirTimes();
         UpdatePlayoutStatusHud();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
 
         StatusText = target.FixedStartTime.HasValue
             ? $"Pinned '{target.MediaItem.Name}' start time at {target.FixedStartTime.Value:hh\\:mm\\:ss}."
@@ -3081,7 +3211,7 @@ public partial class MainWindowViewModel : ObservableObject
         }
         UpdatePredictedAirTimes();
         UpdatePlayoutStatusHud();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = targets.Count == 1
             ? $"Cleared fixed start time on '{targets[0].MediaItem.Name}'."
             : $"Cleared fixed start time on {targets.Count} selected clips.";
@@ -3232,7 +3362,7 @@ public partial class MainWindowViewModel : ObservableObject
         target.RefreshDisplay();
         UpdatePlaylistTotals();
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = $"PVW Set In-Point on '{target.MediaItem.Name}' to {target.MediaItem.InPoint:hh\\:mm\\:ss}.";
     }
 
@@ -3245,7 +3375,7 @@ public partial class MainWindowViewModel : ObservableObject
         {
             var continuation = ApplyTrimAndSplitContinuation(target, target.MediaItem.InPoint, pos, true);
             _ = SyncEnginePlaylistAsync();
-            _ = PersistPlaylistSafeAsync();
+            ScheduleDebouncedPlaylistSave();
             StatusText = FormatTrimStatusMessage("PVW: ", target.MediaItem, continuation);
         }
     }
@@ -3337,7 +3467,7 @@ public partial class MainWindowViewModel : ObservableObject
             t.RefreshDisplay();
         }
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = targets.Count == 1
             ? (preset != null
                 ? $"Attached CG '{preset.Name}' to '{targets[0].MediaItem.Name}'."
@@ -3567,7 +3697,7 @@ public partial class MainWindowViewModel : ObservableObject
             _suppressSelectedSync = false;
         }
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = targets.Count == 1
             ? $"Transition on '{targets[0].MediaItem.Name}' set to {transition}."
             : $"Transition set to {transition} on {targets.Count} selected clips.";
@@ -3590,7 +3720,7 @@ public partial class MainWindowViewModel : ObservableObject
             _suppressSelectedSync = false;
         }
         _ = SyncEnginePlaylistAsync();
-        _ = PersistPlaylistSafeAsync();
+        ScheduleDebouncedPlaylistSave();
         StatusText = targets.Count == 1
             ? $"Audio track on '{targets[0].MediaItem.Name}' set to {track}."
             : $"Audio track set to {track} on {targets.Count} selected clips.";
@@ -3943,6 +4073,28 @@ public partial class MainWindowViewModel : ObservableObject
 
     public void Cleanup()
     {
+        bool flushNeeded = _hasPendingPlaylistSave;
+        _hasPendingPlaylistSave = false;
+        _saveDebounceCts?.Cancel();
+        _saveDebounceCts?.Dispose();
+        _saveDebounceCts = null;
+
+        if (flushNeeded && _persistence != null)
+        {
+            try
+            {
+                var snapshot = PlaylistItems.Select(vm => vm.ToPlaylistItem()).ToList();
+                string playlistName = CurrentPlaylistName;
+                bool loop = LoopPlaylist;
+                bool autoPlayNext = AutoPlayNext;
+                Task.Run(() => SaveSnapshotCoreAsync(playlistName, snapshot, loop, autoPlayNext)).Wait(2000);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Cleanup", "Pending playlist flush timed out on cleanup.", ex);
+            }
+        }
+
         _wallClockTimer?.Stop();
 
         if (_onStateChanged != null) _playbackEngine.StateChanged -= _onStateChanged;

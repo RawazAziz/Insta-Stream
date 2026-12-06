@@ -30,10 +30,13 @@ public partial class App : Application
     private bool _webRemoteEnabled = true;
     private int _webRemotePort = 5080;
     private string _webRemoteApiKey = string.Empty;
+    private bool _exceptionHandlersRegistered;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        RegisterGlobalExceptionHandlers();
+        AppLog.Info("App", "Insta Stream starting up.");
 
         try
         {
@@ -62,6 +65,7 @@ public partial class App : Application
             await hotkeyService.LoadAsync();
 
             _preferences = await _preferencesStore.LoadAsync();
+            AppThemeManager.ApplyPlaylistFontSize(_preferences.PlaylistFontSize);
             _webRemoteEnabled = _preferences.WebRemoteEnabled;
             _webRemotePort = _preferences.WebRemotePort;
 
@@ -90,6 +94,19 @@ public partial class App : Application
             var vm = _host.Services.GetRequiredService<MainWindowViewModel>();
             await vm.InitializeFromPersistenceAsync();
             vm.ApplyPersistedFillerSettings(_preferences.AutoFillEnabled, _preferences.SelectedFillerPlaylistName);
+            vm.FollowOnAirRow = _preferences.FollowOnAirRow;
+            vm.FollowOnAirPreferenceChanged = follow =>
+            {
+                _preferences.FollowOnAirRow = follow;
+                _ = SavePreferencesSafeAsync();
+            };
+            mainWindow.ApplySavedColumnLayout(_preferences);
+            mainWindow.ColumnLayoutChanged = (widths, indices) =>
+            {
+                _preferences.RundownColumnWidths = widths;
+                _preferences.RundownColumnDisplayIndices = indices;
+                _ = SavePreferencesSafeAsync();
+            };
             vm.AutoFillPreferencesChanged = (enabled, fillerName) =>
             {
                 _preferences.AutoFillEnabled = enabled;
@@ -155,13 +172,50 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
+            AppLog.Error("App", "Fatal startup initialization error.", ex);
             MessageBox.Show(
-                $"Insta Stream failed to initialize:\n\n{ex.Message}",
+                $"Insta Stream failed to initialize:\n\n{ex.Message}\n\nLog folder: {AppLog.LogDirectory}",
                 "Startup Error",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             Shutdown(-1);
         }
+    }
+
+    private void RegisterGlobalExceptionHandlers()
+    {
+        if (_exceptionHandlersRegistered) return;
+        _exceptionHandlersRegistered = true;
+
+        DispatcherUnhandledException += (_, args) =>
+        {
+            AppLog.Error("Dispatcher", "Unhandled UI exception.", args.Exception);
+            args.Handled = true;
+            try
+            {
+                var mainVm = _host?.Services.GetService<MainWindowViewModel>();
+                if (mainVm != null)
+                {
+                    mainVm.StatusText = $"Recovered UI error (logged): {args.Exception.Message}";
+                }
+            }
+            catch
+            {
+                // Best-effort status update
+            }
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            var ex = args.ExceptionObject as Exception;
+            AppLog.Error("AppDomain", $"Unhandled domain exception (terminating={args.IsTerminating}).", ex);
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            AppLog.Error("TaskScheduler", "Unobserved background task exception.", args.Exception);
+            args.SetObserved();
+        };
     }
 
     private async Task OpenSettingsDialogAsync(
@@ -179,7 +233,7 @@ public partial class App : Application
         var hotkeyService = _host.Services.GetRequiredService<HotkeyService>();
         var currentAspect = (playbackEngine as FFmpegPlaybackEngine)?.DefaultAspectRatioMode ?? AspectRatioMode.Letterbox;
 
-        var dialog = new SettingsWindow(channelSettings, outputSettings, currentAspect, _webRemoteEnabled, _webRemotePort, _webRemoteApiKey, hotkeyService, operatorLock)
+        var dialog = new SettingsWindow(channelSettings, outputSettings, currentAspect, _webRemoteEnabled, _webRemotePort, _webRemoteApiKey, hotkeyService, operatorLock, _preferences.PlaylistFontSize)
         {
             Owner = owner
         };
@@ -239,6 +293,10 @@ public partial class App : Application
                 hotkeyService.Register(action, gesture);
             }
             await hotkeyService.SaveAsync();
+            if (owner is MainWindow mw)
+            {
+                mw.RefreshHotkeyToolTips();
+            }
 
             await outputDevice.InitializeAsync(channelSettings);
             var modeSpec = VideoModeCatalog.Resolve(channelSettings.VideoMode);
@@ -268,6 +326,8 @@ public partial class App : Application
             _preferences.DefaultAspectRatioMode = dialog.ResultAspectRatioMode;
             _preferences.AutoFillEnabled = vm.AutoFillEnabled;
             _preferences.SelectedFillerPlaylistName = vm.SelectedFillerPlaylistName;
+            _preferences.PlaylistFontSize = dialog.ResultPlaylistFontSize;
+            AppThemeManager.ApplyPlaylistFontSize(_preferences.PlaylistFontSize);
             await SavePreferencesSafeAsync();
 
             if (webChanged)
@@ -276,7 +336,7 @@ public partial class App : Application
             }
 
             vm.RefreshOutputStatuses();
-            vm.StatusText = $"Settings saved (NDI: \"{dialog.ResultChannelName}\", Canvas: {modeSpec.DisplayName}, Theme: {AppThemeManager.GetDisplayName(channelSettings.Theme)}).";
+            vm.StatusText = $"Settings saved (NDI: \"{dialog.ResultChannelName}\", Canvas: {modeSpec.DisplayName}, Theme: {AppThemeManager.GetDisplayName(channelSettings.Theme)}, Playlist Font: {_preferences.PlaylistFontSize:0.#} pt).";
         }
     }
 

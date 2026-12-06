@@ -25,11 +25,10 @@ public static class StreamCredentialProtector
             var cipherBytes = ProtectedData.Protect(plainBytes, Entropy, DataProtectionScope.CurrentUser);
             return "ENC:" + Convert.ToBase64String(cipherBytes);
         }
-        catch
+        catch (Exception ex)
         {
-            // Fallback for environments where DPAPI is unavailable
-            var plainBytes = Encoding.UTF8.GetBytes(plainText);
-            return "OBF:" + Convert.ToBase64String(plainBytes);
+            AppLog.Error("CredentialProtector", "Windows DPAPI encryption failed; refusing plaintext fallback.", ex);
+            throw new CryptographicException("Unable to encrypt stream key using Windows DPAPI.", ex);
         }
     }
 

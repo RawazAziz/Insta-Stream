@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows10.0.17763.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\InstaStream.Core\InstaStream.Core.csproj" />
+    <ProjectReference Include="..\..\src\InstaStream.Data\InstaStream.Data.csproj" />
+    <ProjectReference Include="..\..\src\InstaStream.Engine\InstaStream.Engine.csproj" />
+    <ProjectReference Include="..\..\src\InstaStream.Web\InstaStream.Web.csproj" />
+    <ProjectReference Include="..\..\src\InstaStream.UI\InstaStream.UI.csproj" />
+  </ItemGroup>
+</Project>

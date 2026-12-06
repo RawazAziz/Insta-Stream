@@ -6,4 +6,7 @@
     <Project Path="src/InstaStream.UI/InstaStream.UI.csproj" />
     <Project Path="src/InstaStream.Web/InstaStream.Web.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/InstaStream.Tests/InstaStream.Tests.csproj" />
+  </Folder>
 </Solution>

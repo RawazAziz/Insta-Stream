@@ -70,6 +70,7 @@
                         <Separator/>
                         <MenuItem Header="Scan Watch Folder" Command="{Binding ScanLibraryCommand}"/>
                         <MenuItem Header="Browse Watch Folder..." Command="{Binding BrowseWatchFolderCommand}"/>
+                        <MenuItem Header="Reset Rundown Columns Layout" Click="ResetColumnsMenuItem_Click"/>
                         <Separator/>
                         <MenuItem Header="Export As-Run Log (CSV)..." Command="{Binding ExportLogsCsvCommand}"/>
                         <MenuItem Header="Export As-Run Log (PDF)..." Command="{Binding ExportLogsPdfCommand}"/>
@@ -105,6 +106,7 @@
 
                     <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Help">
                         <MenuItem x:Name="CheckUpdatesMenuItem" Header="Check for Updates..." Click="HelpCheckUpdatesMenuItem_Click"/>
+                        <MenuItem Header="Open Diagnostic Logs Folder..." Click="HelpOpenLogsMenuItem_Click"/>
                         <Separator/>
                         <MenuItem Header="Keyboard Shortcuts" Click="HelpShortcutsMenuItem_Click"/>
                         <MenuItem Header="About Insta Stream" Click="HelpAboutMenuItem_Click"/>
@@ -421,9 +423,9 @@
                         <DockPanel>
                             <TextBlock DockPanel.Dock="Left" Text="Input Preview" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button Style="{StaticResource StudioButton}" Command="{Binding CuePreviewCommand}" Content="CUE" Padding="5,1" FontSize="9" Margin="1,0"/>
-                                <Button Style="{StaticResource StudioButton}" Command="{Binding MarkInPvwCommand}" Content="[ IN" Padding="4,1" FontSize="9" Margin="1,0" ToolTip="Mark In from PVW"/>
-                                <Button Style="{StaticResource StudioButton}" Command="{Binding MarkOutPvwCommand}" Content="OUT ]" Padding="4,1" FontSize="9" Margin="1,0" ToolTip="Mark Out from PVW"/>
+                                <Button Style="{StaticResource StudioButton}" Command="{Binding CuePreviewCommand}" Content="CUE" Padding="5,1" FontSize="9" Margin="1,0" ToolTip="Send selected clip to Input Preview (PVW)"/>
+                                <Button Style="{StaticResource StudioButton}" Command="{Binding MarkInPvwCommand}" Content="[ IN" Padding="4,1" FontSize="9" Margin="1,0" ToolTip="Mark In from PVW ([)"/>
+                                <Button Style="{StaticResource StudioButton}" Command="{Binding MarkOutPvwCommand}" Content="OUT ]" Padding="4,1" FontSize="9" Margin="1,0" ToolTip="Mark Out from PVW (])"/>
                                 <Button Style="{StaticResource StudioTakeButton}" Command="{Binding TakePreviewToProgramCommand}" Content="TAKE" Padding="6,1" FontSize="9" Margin="2,0,0,0" ToolTip="Take PVW to ON AIR"/>
                             </StackPanel>
                         </DockPanel>
@@ -545,9 +547,9 @@
                         <Border Background="#EAECEF" BorderBrush="{DynamicResource StudioBorderStrongBrush}" BorderThickness="1" CornerRadius="1" Padding="6,1" Margin="0,0,4,0">
                             <TextBlock Text="{Binding PositionDisplay}" Foreground="#1E222A" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold"/>
                         </Border>
-                        <Button Style="{StaticResource StudioButton}" Command="{Binding MarkInCommand}" Content="[ IN" Padding="5,1" FontSize="9.5"/>
-                        <Button Style="{StaticResource StudioButton}" Command="{Binding MarkOutCommand}" Content="OUT ]" Padding="5,1" FontSize="9.5"/>
-                        <Button Style="{StaticResource StudioButton}" Command="{Binding ClearTrimCommand}" Content="CLR" Padding="5,1" FontSize="9.5"/>
+                        <Button x:Name="MarkInToolbarBtn" Style="{StaticResource StudioButton}" Command="{Binding MarkInCommand}" Content="[ IN" Padding="5,1" FontSize="9.5" ToolTip="Mark In at active playhead ([)"/>
+                        <Button x:Name="MarkOutToolbarBtn" Style="{StaticResource StudioButton}" Command="{Binding MarkOutCommand}" Content="OUT ]" Padding="5,1" FontSize="9.5" ToolTip="Mark Out at active playhead (])"/>
+                        <Button Style="{StaticResource StudioButton}" Command="{Binding ClearTrimCommand}" Content="CLR" Padding="5,1" FontSize="9.5" ToolTip="Clear trim In / Out points"/>
                         <TextBlock Text="{Binding SelectedTrimDisplay}" Foreground="#9CE8BA" FontFamily="Consolas" FontSize="10"
                                    VerticalAlignment="Center" Margin="6,0" MaxWidth="120" TextTrimming="CharacterEllipsis"/>
                         <TextBlock Text="TRACK" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="9" FontWeight="Bold" VerticalAlignment="Center" Margin="4,0,3,0"/>
@@ -599,23 +601,24 @@
 
                 <!-- Left: Media & Rundown Actions -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding AddMediaCommand}" Content="Add Video" Padding="8,4" FontSize="10.5"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding AddMediaCommand}" Content="Add Video" Padding="8,4" FontSize="10.5" ToolTip="Add video, audio, or image files (Ctrl+O)"/>
                     <Button Style="{StaticResource StudioButton}" Command="{Binding AddLiveSourceCommand}" Content="Add Live" Padding="8,4" FontSize="10.5" ToolTip="Add NDI input, camera capture card, or RTMP/SRT/HLS stream"/>
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding CuePreviewCommand}" Content="To PVW" Padding="8,4" FontSize="10.5"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding CuePreviewCommand}" Content="To PVW" Padding="8,4" FontSize="10.5" ToolTip="Load selected clip into Preview monitor (PVW)"/>
                     <Button Style="{StaticResource StudioButton}" Command="{Binding RemoveMediaCommand}" Content="Delete" Padding="8,4" FontSize="10.5" ToolTip="Remove selected clip(s) (Del)"/>
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding ClearPlaylistCommand}" Content="Clear All" Padding="8,4" FontSize="10.5"/>
+                    <Button Style="{StaticResource StudioButton}" Command="{Binding ClearPlaylistCommand}" Content="Clear All" Padding="8,4" FontSize="10.5" ToolTip="Clear all clips from the current rundown"/>
                     <Button Style="{StaticResource StudioButton}" Command="{Binding SavePlaylistCommand}" Content="Save" Padding="10,4" FontSize="10.5" ToolTip="Save active playlist to database (Ctrl+S)"/>
                 </StackPanel>
 
                 <!-- Center: Primary Broadcast Transport Buttons -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
-                    <Button Style="{StaticResource StudioPrimaryButton}" Command="{Binding PlayCommand}" Content="Play" Width="58" Padding="6,5" FontSize="11" FontWeight="Bold" ToolTip="Play / Resume On-Air (F5 / Space)"/>
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding CueHoldSelectedCommand}" Content="Cue" Width="48" Padding="6,5" FontSize="11" ToolTip="Cue selected clip on PGM &amp; hold Frame 0 (F6)"/>
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding NextCommand}" Content="Next" Width="54" Padding="6,5" FontSize="11" ToolTip="Advance to Next Clip (F8)"/>
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding PauseCommand}" Content="Pause" Width="56" Padding="6,5" FontSize="11" ToolTip="Pause On-Air (Space)"/>
-                    <Button Style="{StaticResource StudioButton}" Command="{Binding StopCommand}" Content="Stop" Width="54" Padding="6,5" FontSize="11" ToolTip="Stop Output &amp; Preserve Queue (F7)"/>
-                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding LoopPlaylist, Mode=TwoWay}" Content="Loop" Padding="7,4" FontSize="10"/>
-                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding AutoPlayNext, Mode=TwoWay}" Content="Auto" Padding="7,4" FontSize="10"/>
+                    <Button x:Name="PlayTransportBtn" Style="{StaticResource StudioPrimaryButton}" Command="{Binding PlayCommand}" Content="Play" Width="58" Padding="6,5" FontSize="11" FontWeight="Bold" ToolTip="Play / Resume On-Air (F5 / Space)"/>
+                    <Button x:Name="CueTransportBtn" Style="{StaticResource StudioButton}" Command="{Binding CueHoldSelectedCommand}" Content="Cue" Width="48" Padding="6,5" FontSize="11" ToolTip="Cue selected clip on PGM &amp; hold Frame 0 (F6)"/>
+                    <Button x:Name="NextTransportBtn" Style="{StaticResource StudioButton}" Command="{Binding NextCommand}" Content="Next" Width="54" Padding="6,5" FontSize="11" ToolTip="Advance to Next Clip (F8)"/>
+                    <Button x:Name="PauseTransportBtn" Style="{StaticResource StudioButton}" Command="{Binding PauseCommand}" Content="Pause" Width="56" Padding="6,5" FontSize="11" ToolTip="Pause / Resume On-Air (Space)"/>
+                    <Button x:Name="StopTransportBtn" Style="{StaticResource StudioButton}" Command="{Binding StopCommand}" Content="Stop" Width="54" Padding="6,5" FontSize="11" ToolTip="Stop Output &amp; Preserve Queue (F7)"/>
+                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding LoopPlaylist, Mode=TwoWay}" Content="Loop" Padding="7,4" FontSize="10" ToolTip="Loop active playlist when end is reached"/>
+                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding AutoPlayNext, Mode=TwoWay}" Content="Auto" Padding="7,4" FontSize="10" ToolTip="Automatically advance to the next clip in queue"/>
+                    <ToggleButton Style="{StaticResource StudioToggleButton}" IsChecked="{Binding FollowOnAirRow, Mode=TwoWay}" Content="Follow" Padding="7,4" FontSize="10" ToolTip="Auto-scroll playlist to keep the active On-Air row visible"/>
                 </StackPanel>
 
                 <!-- Right: Playlist End Time + Move Up / Down -->
@@ -654,7 +657,9 @@
                   SelectedItem="{Binding SelectedItem, Mode=TwoWay}"
                   SelectionMode="Extended"
                   CanUserSortColumns="False"
-                  CanUserReorderColumns="False"
+                  CanUserReorderColumns="True"
+                  CanUserResizeColumns="True"
+                  ColumnReordered="RundownGrid_ColumnReordered"
                   EnableRowVirtualization="True"
                   VirtualizingPanel.IsVirtualizing="True"
                   VirtualizingPanel.VirtualizationMode="Recycling"
@@ -668,13 +673,37 @@
                   Drop="RundownGrid_Drop"
                   PreviewMouseRightButtonDown="RundownGrid_PreviewMouseRightButtonDown"
                   ContextMenuOpening="RundownGrid_ContextMenuOpening">
+            <DataGrid.Resources>
+                <Style x:Key="RundownCellTextStyle" TargetType="TextBlock">
+                    <Setter Property="Foreground" Value="White"/>
+                    <Setter Property="VerticalAlignment" Value="Center"/>
+                    <Setter Property="FontFamily" Value="Segoe UI"/>
+                    <Setter Property="FontSize" Value="{DynamicResource StudioPlaylistFontSize}"/>
+                </Style>
+                <Style x:Key="RundownCenteredCellTextStyle" TargetType="TextBlock" BasedOn="{StaticResource RundownCellTextStyle}">
+                    <Setter Property="HorizontalAlignment" Value="Center"/>
+                </Style>
+                <Style x:Key="RundownTrimmedCellTextStyle" TargetType="TextBlock" BasedOn="{StaticResource RundownCellTextStyle}">
+                    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                </Style>
+            </DataGrid.Resources>
+            <DataGrid.ColumnHeaderStyle>
+                <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource {x:Type DataGridColumnHeader}}">
+                    <Setter Property="FontSize" Value="{DynamicResource StudioPlaylistHeaderFontSize}"/>
+                </Style>
+            </DataGrid.ColumnHeaderStyle>
+            <DataGrid.RowStyle>
+                <Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+                    <Setter Property="MinHeight" Value="{DynamicResource StudioPlaylistRowMinHeight}"/>
+                </Style>
+            </DataGrid.RowStyle>
             <DataGrid.ContextMenu>
                 <ContextMenu x:Name="RundownContextMenu">
                     <MenuItem x:Name="JumpMenuItem" Header="Jump" Command="{Binding CueSelectedCommand}" FontWeight="SemiBold"/>
                     <MenuItem x:Name="SendToPvwMenuItem" Header="Send to Preview (PVW)" Command="{Binding CuePreviewCommand}"/>
                     <MenuItem x:Name="SetFixedStartMenuItem" Header="Set Fixed Start Time..." Click="SetFixedStartMenuItem_Click" FontWeight="SemiBold"/>
                     <MenuItem x:Name="ClearFixedStartMenuItem" Header="Clear Fixed Start Time" Command="{Binding ClearSelectedFixedStartCommand}"/>
-                    <MenuItem x:Name="InsertBelowMenuItem" Header="Insert Media Below This Row..." Command="{Binding AddMediaCommand}"/>
+                    <MenuItem x:Name="InsertBelowMenuItem" Header="Insert Media Below This Row..." InputGestureText="Ctrl+O" Command="{Binding AddMediaCommand}"/>
                     <Separator/>
                     <MenuItem x:Name="CopyMenuItem" Header="Copy" InputGestureText="Ctrl+C" Command="{Binding CopyMediaCommand}"/>
                     <MenuItem x:Name="CutMenuItem" Header="Cut" InputGestureText="Ctrl+X" Command="{Binding CutMediaCommand}"/>
@@ -695,26 +724,15 @@
                     <MenuItem x:Name="MoveUpMenuItem" Header="Move Up" Command="{Binding MoveUpCommand}"/>
                     <MenuItem x:Name="MoveDownMenuItem" Header="Move Down" Command="{Binding MoveDownCommand}"/>
                     <MenuItem x:Name="MoveToPositionMenuItem" Header="Move to Position #..." Click="MoveToPositionMenuItem_Click"/>
-                    <MenuItem x:Name="RemoveClipsMenuItem" Header="Remove from Rundown" Command="{Binding RemoveMediaCommand}"/>
+                    <MenuItem x:Name="RemoveClipsMenuItem" Header="Remove from Rundown" InputGestureText="Del" Command="{Binding RemoveMediaCommand}"/>
                 </ContextMenu>
             </DataGrid.ContextMenu>
             <DataGrid.Columns>
-                <DataGridTextColumn Header="No." Binding="{Binding DisplayNumber}" Width="40" FontFamily="Segoe UI" FontSize="11">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
+                <DataGridTextColumn Header="No." Binding="{Binding DisplayNumber}" Width="40" ElementStyle="{StaticResource RundownCenteredCellTextStyle}"/>
 
-                <DataGridTextColumn Header="Start Time" Binding="{Binding PredictedStartDisplay}" Width="76" FontFamily="Segoe UI" FontSize="11">
+                <DataGridTextColumn Header="Start Time" Binding="{Binding PredictedStartDisplay}" Width="76">
                     <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource RundownCenteredCellTextStyle}">
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding IsFixedStartTime}" Value="True">
                                     <Setter Property="Foreground" Value="#FFE066"/>
@@ -726,93 +744,37 @@
                     </DataGridTextColumn.ElementStyle>
                 </DataGridTextColumn>
 
-                <DataGridTextColumn Header="End Time" Binding="{Binding PredictedEndDisplay}" Width="72" FontFamily="Segoe UI" FontSize="11">
+                <DataGridTextColumn Header="End Time" Binding="{Binding PredictedEndDisplay}" Width="72" ElementStyle="{StaticResource RundownCenteredCellTextStyle}"/>
+
+                <DataGridTextColumn Header="File / Command" Binding="{Binding MediaItem.Name}" Width="*" MinWidth="180" ElementStyle="{StaticResource RundownTrimmedCellTextStyle}"/>
+
+                <DataGridTextColumn Header="Trim" Binding="{Binding TrimSummary}" Width="74">
                     <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource RundownCenteredCellTextStyle}">
+                            <Setter Property="FontSize" Value="{DynamicResource StudioPlaylistTrimFontSize}"/>
                         </Style>
                     </DataGridTextColumn.ElementStyle>
                 </DataGridTextColumn>
 
-                <DataGridTextColumn Header="File / Command" Binding="{Binding MediaItem.Name}" Width="*" MinWidth="180" FontFamily="Segoe UI" FontSize="11">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
+                <DataGridTextColumn Header="Duration" Binding="{Binding DurationFormatted}" Width="70" ElementStyle="{StaticResource RundownCenteredCellTextStyle}"/>
 
-                <DataGridTextColumn Header="Trim" Binding="{Binding TrimSummary}" Width="74" FontFamily="Segoe UI" FontSize="10.5">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
+                <DataGridTextColumn Header="Audio" Binding="{Binding MediaItem.AudioTrack}" Width="56" ElementStyle="{StaticResource RundownCenteredCellTextStyle}"/>
 
-                <DataGridTextColumn Header="Duration" Binding="{Binding DurationFormatted}" Width="70" FontFamily="Segoe UI" FontSize="11">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
+                <DataGridTextColumn Header="Trans" Binding="{Binding Transition}" Width="56" ElementStyle="{StaticResource RundownCenteredCellTextStyle}"/>
 
-                <DataGridTextColumn Header="Audio" Binding="{Binding MediaItem.AudioTrack}" Width="56" FontFamily="Segoe UI" FontSize="11">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
+                <DataGridTextColumn Header="CG" Binding="{Binding CgTemplateName}" Width="78" ElementStyle="{StaticResource RundownTrimmedCellTextStyle}"/>
 
-                <DataGridTextColumn Header="Trans" Binding="{Binding Transition}" Width="56" FontFamily="Segoe UI" FontSize="11">
+                <DataGridTextColumn Header="Media" Binding="{Binding MediaSummary}" Width="265">
                     <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="HorizontalAlignment" Value="Center"/>
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
-
-                <DataGridTextColumn Header="CG" Binding="{Binding CgTemplateName}" Width="78" FontFamily="Segoe UI" FontSize="11">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
-                        </Style>
-                    </DataGridTextColumn.ElementStyle>
-                </DataGridTextColumn>
-
-                <DataGridTextColumn Header="Media" Binding="{Binding MediaSummary}" Width="265" FontFamily="Segoe UI" FontSize="11">
-                    <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource RundownTrimmedCellTextStyle}">
                             <Setter Property="ToolTip" Value="{Binding MediaSummary}"/>
                         </Style>
                     </DataGridTextColumn.ElementStyle>
                 </DataGridTextColumn>
 
-                <DataGridTextColumn Header="Path" Binding="{Binding FilePathDisplay}" Width="230" FontFamily="Segoe UI" FontSize="11">
+                <DataGridTextColumn Header="Path" Binding="{Binding FilePathDisplay}" Width="230">
                     <DataGridTextColumn.ElementStyle>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Foreground" Value="White"/>
-                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-                            <Setter Property="VerticalAlignment" Value="Center"/>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource RundownTrimmedCellTextStyle}">
                             <Setter Property="ToolTip" Value="{Binding FilePathDisplay}"/>
                         </Style>
                     </DataGridTextColumn.ElementStyle>
@@ -830,6 +792,12 @@
 
                 <DockPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
                     <Ellipse DockPanel.Dock="Left" Width="6" Height="6" Fill="{DynamicResource StudioAccentHoverBrush}" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0"
+                                Visibility="{Binding IsScanningBatch, Converter={StaticResource BoolToVisConverter}}">
+                        <TextBlock Text="{Binding BatchScanLabel}" Foreground="#7AB8F5" FontFamily="Consolas" FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <ProgressBar Width="96" Height="8" Minimum="0" Maximum="100" Value="{Binding BatchScanProgressPercent}"
+                                     Background="#1B222D" Foreground="#3B75AD" BorderBrush="{DynamicResource StudioBorderBrush}" BorderThickness="1" VerticalAlignment="Center"/>
+                    </StackPanel>
                     <TextBlock Text="{Binding StatusText}" ToolTip="{Binding StatusText}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="10.5"
                                TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                 </DockPanel>
@@ -840,9 +808,9 @@
                     <ComboBox ItemsSource="{Binding AvailableLoudnessTargets}" SelectedItem="{Binding TargetLoudnessLufs, Mode=TwoWay}"
                               Width="52" Padding="4,1" Margin="0,0,8,0" FontSize="10" ToolTip="Target LUFS loudness"/>
                     <TextBlock Text="{Binding AudioStatusLabel}" Foreground="{DynamicResource StudioTextMutedBrush}" FontSize="10" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="GAIN" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="9.5" FontWeight="Bold" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="GAIN" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontSize="9.5" FontWeight="Bold" Margin="0,0,4,0" VerticalAlignment="Center" ToolTip="Master output gain (press M to toggle Mute)"/>
                     <Slider Width="76" Value="{Binding Volume, Mode=TwoWay}" Minimum="0" Maximum="1" SmallChange="0.05" LargeChange="0.1"
-                            IsEnabled="{Binding IsAudioSupported}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            IsEnabled="{Binding IsAudioSupported}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip="Master output gain slider (M to toggle Mute)"/>
                     <TextBlock Text="{Binding VolumePercentDisplay}" Foreground="{DynamicResource StudioTextPrimaryBrush}" FontFamily="Consolas" FontSize="10.5" Width="34" VerticalAlignment="Center"/>
                 </StackPanel>
             </Grid>

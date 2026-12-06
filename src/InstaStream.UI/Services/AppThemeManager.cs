@@ -13,6 +13,13 @@ public static class AppThemeManager
     public const string MidnightDarkKey = "MidnightDark";
     public const string BroadcastBlueKey = "BroadcastBlue";
 
+    public const double DefaultPlaylistFontSize = 11.0;
+    public const double MinPlaylistFontSize = 9.0;
+    public const double MaxPlaylistFontSize = 24.0;
+
+    public static double CurrentPlaylistFontSize { get; private set; } = DefaultPlaylistFontSize;
+    public static event Action<double>? PlaylistFontSizeChanged;
+
     public static IReadOnlyList<AppThemeOption> AvailableThemes { get; } = new[]
     {
         new AppThemeOption(ClassicKey, "Classic Studio", "Warm studio grey console with bronze-tan rundown and status highlights"),
@@ -66,6 +73,30 @@ public static class AppThemeManager
             brush.Freeze();
             resources[brushKey] = brush;
         }
+    }
+
+    public static double NormalizePlaylistFontSize(double size)
+    {
+        if (double.IsNaN(size) || double.IsInfinity(size))
+            return DefaultPlaylistFontSize;
+        return Math.Clamp(Math.Round(size * 2.0) / 2.0, MinPlaylistFontSize, MaxPlaylistFontSize);
+    }
+
+    public static void ApplyPlaylistFontSize(double fontSize, ResourceDictionary? targetResources = null)
+    {
+        double normalized = NormalizePlaylistFontSize(fontSize);
+        CurrentPlaylistFontSize = normalized;
+
+        var resources = targetResources ?? Application.Current?.Resources;
+        if (resources != null)
+        {
+            resources["StudioPlaylistFontSize"] = normalized;
+            resources["StudioPlaylistTrimFontSize"] = Math.Max(MinPlaylistFontSize - 0.5, normalized - 0.5);
+            resources["StudioPlaylistHeaderFontSize"] = Math.Clamp(normalized - 0.5, 10.5, 16.0);
+            resources["StudioPlaylistRowMinHeight"] = Math.Max(22.0, Math.Round(normalized * 1.9 + 1.0));
+        }
+
+        PlaylistFontSizeChanged?.Invoke(normalized);
     }
 
     private static Dictionary<string, string> GetClassicPalette() => new()

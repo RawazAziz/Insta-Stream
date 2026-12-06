@@ -8,6 +8,12 @@ $root = Split-Path -Parent $PSScriptRoot
 $stagingApp = Join-Path $PSScriptRoot "staging\app"
 $prereqsDir = Join-Path $PSScriptRoot "prereqs"
 $vcRedist = Join-Path $prereqsDir "vc_redist.x64.exe"
+$prereqFfmpeg = Join-Path $prereqsDir "ffmpeg.exe"
+
+New-Item -ItemType Directory -Force -Path $prereqsDir | Out-Null
+if ((Test-Path (Join-Path $stagingApp "ffmpeg.exe")) -and -not (Test-Path $prereqFfmpeg)) {
+    Copy-Item (Join-Path $stagingApp "ffmpeg.exe") $prereqFfmpeg -Force
+}
 
 Write-Host "==> Publishing InstaStream.UI ($Configuration, win-x64, self-contained)..."
 if (Test-Path $stagingApp) { Remove-Item -Recurse -Force $stagingApp }
@@ -17,17 +23,19 @@ dotnet publish (Join-Path $root "src\InstaStream.UI\InstaStream.UI.csproj") `
     -c $Configuration `
     -r win-x64 `
     --self-contained true `
-    -p:PublishReadyToRun=true `
-    -p:DebugType=None `
-    -p:DebugSymbols=false `
     -o $stagingApp
 
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
 
+# Strip symbol files from installer staging cleanly without MSBuild toolset conflicts
+Get-ChildItem -Path $stagingApp -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
 $ffmpegCandidates = @(
     $FfmpegPath,
     $env:FFMPEG_PATH,
+    $prereqFfmpeg,
     ((Get-Command ffmpeg.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)),
+    "C:\Program Files\Insta Stream\ffmpeg.exe",
     "C:\ffmpeg\bin\ffmpeg.exe",
     "C:\Program Files\ffmpeg\bin\ffmpeg.exe",
     "C:\Program Files\EibolSoft\FFmpeg Batch AV Converter\ffmpeg.exe"
@@ -39,8 +47,6 @@ if ($resolvedFfmpeg) {
 } else {
     Write-Warning "ffmpeg.exe not found locally; installer 'ffmpeg' component requires ffmpeg.exe in staging."
 }
-
-New-Item -ItemType Directory -Force -Path $prereqsDir | Out-Null
 if (-not (Test-Path $vcRedist)) {
     Write-Host "==> Downloading Microsoft VC++ 2015-2022 x64 Redistributable..."
     Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $vcRedist -UseBasicParsing
@@ -62,6 +68,8 @@ Write-Host "==> Compiling Windows Setup Installer via $iscc..."
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed." }
 
 $issContent = Get-Content $issPath -Raw
-$outBase = if ($issContent -match 'OutputBaseFilename=([^\r\n]+)') { $matches[1].Trim() } else { "InstaStreamSetup-1.0.1-x64" }
+$outBase = if ($issContent -match 'OutputBaseFilename=([^\r\n]+)') { $matches[1].Trim() } else { "InstaStreamSetup-1.0.4-x64" }
 $outExe = Join-Path $PSScriptRoot "output\$outBase.exe"
+$sha256 = (Get-FileHash -Path $outExe -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "==> Built installer: $outExe ($(([math]::Round((Get-Item $outExe).Length / 1MB, 1))) MB)"
+Write-Host "==> SHA-256: $sha256  $outBase.exe"

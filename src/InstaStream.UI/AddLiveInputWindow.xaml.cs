@@ -39,6 +39,11 @@ public partial class AddLiveInputWindow : Window
             NdiSourcesList.ItemsSource = found;
             if (found.Count > 0) NdiSourcesList.SelectedIndex = 0;
         }
+        catch (Exception ex)
+        {
+            AppLog.Warn("AddLiveInput", "NDI LAN discovery failed.", ex);
+            FfmpegStreamStatusText.Text = $"NDI scan error: {ex.Message}";
+        }
         finally
         {
             ScanNdiBtn.Content = "SCAN LAN NDI";

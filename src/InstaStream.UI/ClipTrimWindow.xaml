@@ -3,8 +3,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Clip Trim Editor - In / Out Cut Points"
         Icon="pack://application:,,,/InstaStream.UI;component/Assets/instastream.ico"
-        Width="780" Height="640"
-        MinWidth="660" MinHeight="560"
+        Width="780" Height="700"
+        MinWidth="660" MinHeight="600"
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource StudioCanvasBrush}"
         Foreground="{DynamicResource StudioTextPrimaryBrush}">
@@ -65,6 +65,35 @@
                                Foreground="#7E8796" FontSize="10.5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </DockPanel>
 
+                <!-- Subtle Background Thumbnail Strip + Scan Progress Cue -->
+                <Grid x:Name="ThumbnailStripHost" Margin="0,2,0,4" Visibility="Collapsed">
+                    <ItemsControl x:Name="ThumbnailStripItems" Height="42">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <UniformGrid Rows="1"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Style="{StaticResource StudioButton}" Padding="0" Margin="1,0"
+                                        Background="#0E1117" BorderBrush="#2A303B" Cursor="Hand"
+                                        ToolTip="{Binding Tooltip}" Tag="{Binding TimestampSeconds}"
+                                        Click="ThumbnailSlot_Click">
+                                    <Grid>
+                                        <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" Opacity="0.9"/>
+                                        <Border VerticalAlignment="Bottom" Background="#A007090D" Padding="2,1">
+                                            <TextBlock Text="{Binding Label}" Foreground="#D7E2F0" FontFamily="Consolas" FontSize="8.5" HorizontalAlignment="Center"/>
+                                        </Border>
+                                    </Grid>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <ProgressBar x:Name="ThumbnailProgressBar" Height="2" VerticalAlignment="Bottom"
+                                 Minimum="0" Maximum="8" Value="0"
+                                 Background="Transparent" Foreground="#3B75AD" BorderThickness="0"/>
+                </Grid>
+
                 <!-- Visual In..Out Highlight Strip -->
                 <Grid x:Name="RangeTrackGrid" Height="6" Background="#101318" Margin="6,2,6,2" ClipToBounds="True">
                     <Border x:Name="ActiveRangeHighlight" Background="#2B8A57" HorizontalAlignment="Left" Width="0"/>
@@ -112,13 +141,17 @@
                 </Grid.ColumnDefinitions>
 
                 <TextBlock Grid.Column="0" Text="IN POINT (HH:MM:SS)" Foreground="#7CF7B2" FontSize="10.5" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                <TextBox Grid.Column="1" x:Name="InPointBox" FontFamily="Consolas" LostFocus="TimecodeBox_LostFocus"/>
+                <TextBox Grid.Column="1" x:Name="InPointBox" FontFamily="Consolas"
+                         KeyDown="TimecodeBox_KeyDown" LostFocus="TimecodeBox_LostFocus"
+                         ToolTip="Enter HH:MM:SS, MM:SS, or seconds and press Enter to preview frame"/>
 
                 <TextBlock Grid.Column="3" Text="OUT POINT (HH:MM:SS)" Foreground="#F5B951" FontSize="10.5" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                <TextBox Grid.Column="4" x:Name="OutPointBox" FontFamily="Consolas" LostFocus="TimecodeBox_LostFocus"/>
+                <TextBox Grid.Column="4" x:Name="OutPointBox" FontFamily="Consolas"
+                         KeyDown="TimecodeBox_KeyDown" LostFocus="TimecodeBox_LostFocus"
+                         ToolTip="Enter HH:MM:SS, MM:SS, END, or seconds and press Enter to preview frame"/>
 
                 <TextBlock Grid.Column="5" x:Name="ValidationHintText"
-                           Text="Leave Out Point blank or equal to total duration to play through end of clip."
+                           Text="Type HH:MM:SS and press Enter to preview, or leave Out blank/END for full end."
                            Foreground="#7E8796" FontSize="10.5" VerticalAlignment="Center" TextWrapping="Wrap" Margin="12,0,0,0"/>
             </Grid>
         </Border>

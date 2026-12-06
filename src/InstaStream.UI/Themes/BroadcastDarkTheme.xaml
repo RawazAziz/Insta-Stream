@@ -1,5 +1,6 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
 
     <!-- ==================== BROADCAST STUDIO PALETTE (DYNAMICALLY SWAPPABLE) ==================== -->
     <SolidColorBrush x:Key="StudioCanvasBrush" Color="#383838"/>
@@ -44,6 +45,12 @@
     <SolidColorBrush x:Key="StudioGridRowCuedBrush" Color="#3373AE"/>
     <SolidColorBrush x:Key="StudioGridRowMissingBrush" Color="#E01818"/>
     <SolidColorBrush x:Key="StudioGridRowSelectedBrush" Color="#235C94"/>
+
+    <!-- ==================== PLAYLIST TYPOGRAPHY (DYNAMICALLY SCALABLE) ==================== -->
+    <sys:Double x:Key="StudioPlaylistFontSize">11</sys:Double>
+    <sys:Double x:Key="StudioPlaylistTrimFontSize">10.5</sys:Double>
+    <sys:Double x:Key="StudioPlaylistHeaderFontSize">10.5</sys:Double>
+    <sys:Double x:Key="StudioPlaylistRowMinHeight">22</sys:Double>
 
     <!-- ==================== MONOCHROME VECTOR ICON GEOMETRIES ==================== -->
     <Geometry x:Key="IconPlay">M 2,1 L 12,7 L 2,13 Z</Geometry>

@@ -1,0 +1,76 @@
+INSTA STREAM SOFTWARE LICENSE AGREEMENT (INDIVIDUAL & PERSONAL USE ONLY)
+Copyright (c) 2026 Rawaz (rawazaziz8@gmail.com). All Rights Reserved.
+
+IMPORTANT — PLEASE READ THIS AGREEMENT CAREFULLY BEFORE INSTALLING OR USING
+INSTA STREAM ("THE SOFTWARE"). BY CLICKING "I ACCEPT THE AGREEMENT",
+INSTALLING, COPYING, OR USING THE SOFTWARE, YOU AGREE TO BE BOUND BY ALL
+TERMS OF THIS LICENSE. IF YOU DO NOT AGREE, DO NOT INSTALL OR USE THE SOFTWARE.
+
+1. OWNERSHIP & COPYRIGHT
+All title, ownership rights, and intellectual property rights in and to
+Insta Stream (including all source code, compiled binaries, user interface,
+graphics, branding, and documentation created by Rawaz) belong exclusively
+to Rawaz ("Licensor"). The Software is licensed, not sold.
+
+2. GRANT OF LICENSE — INDIVIDUAL / PERSONAL USE ONLY
+Subject to full compliance with this Agreement, Licensor grants YOU, as an
+individual natural person, a limited, non-exclusive, non-transferable,
+revocable license to download, install, and run the Software solely for
+personal, private, non-commercial, hobby, or individual study purposes on
+personal computer hardware owned or controlled directly by you.
+
+3. STRICT PROHIBITION ON CORPORATE, COMMERCIAL & ORGANIZATIONAL USE
+THIS SOFTWARE IS NOT LICENSED FOR CORPORATIONS, COMPANIES, BUSINESSES,
+GOVERNMENT AGENCIES, BROADCAST STATIONS, MEDIA NETWORKS, OR ORGANIZATIONS.
+
+Without first obtaining an explicit written Commercial License signed by
+Rawaz (contact: rawazaziz8@gmail.com), YOU MAY NOT:
+  (a) Install, deploy, or use the Software on behalf of, or on hardware
+      owned/leased by, any corporation, company, LLC, partnership, TV or
+      radio station, production studio, agency, non-profit organization,
+      or institution;
+  (b) Use the Software in any commercial, revenue-generating, monetized
+      broadcast, client production, or paid service environment;
+  (c) Sell, rent, lease, lend, host as a service, distribute, or
+      sublicense the Software (in original or modified form);
+  (d) Decompile, reverse-engineer, repackage, or remove any copyright,
+      author, or license notice from the Software except as expressly
+      permitted by applicable mandatory law.
+
+For corporate, commercial studio, or multi-seat licensing inquiries, please
+contact: rawazaziz8@gmail.com
+
+4. THIRD-PARTY COMPONENTS
+The Software bundles or integrates third-party libraries and external tools
+governed by their own respective licenses:
+  - .NET 8 Runtime, ASP.NET Core, Entity Framework Core, CommunityToolkit.Mvvm
+    (Microsoft / .NET Foundation — MIT License)
+  - SkiaSharp (MIT License)
+  - NAudio (MIT License)
+  - FFmpeg (ffmpeg.exe, when bundled via installer or supplied by the user —
+    licensed under the GNU LGPL/GPL per FFmpeg's build terms)
+  - NewTek / Vizrt NDI Runtime (dynamically loaded only if installed on your
+    system; governed by Vizrt NDI SDK/Runtime license terms)
+
+5. NO WARRANTY ("AS IS")
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, OR NON-INFRINGEMENT. LICENSOR DOES NOT WARRANT
+UNINTERRUPTED OR ERROR-FREE 24/7 BROADCAST OPERATION.
+
+6. LIMITATION OF LIABILITY
+IN NO EVENT SHALL RAWAZ / LICENSOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING LOSS OF
+BROADCAST AIRTIME, MEDIA FILES, DATA, OR PROFITS) ARISING FROM USE OR
+INABILITY TO USE THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGES.
+
+7. TERMINATION
+This License is effective until terminated. Your rights under this License
+terminate automatically without notice if you fail to comply with any term,
+including any unauthorized corporate or commercial use. Upon termination,
+you must immediately stop using and uninstall/destroy all copies of the
+Software.
+
+Contact & Commercial Licensing:
+Rawaz — rawazaziz8@gmail.com

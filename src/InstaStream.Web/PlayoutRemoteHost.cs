@@ -241,14 +241,36 @@ public static class PlayoutRemoteHost
 
     public static void MapPlayoutEndpoints(WebApplication app, IPlayoutRemoteBridge bridge, string requiredApiKey)
     {
-        bool IsAuthorized(HttpRequest request)
+        var apiKeyLimiter = new FailedAttemptLimiter(maxFailures: 5, cooldown: TimeSpan.FromSeconds(30));
+
+        IResult? AuthorizeRequest(HttpRequest request)
         {
+            string clientKey = request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? "local";
+            if (apiKeyLimiter.IsBlocked(clientKey, out var remaining))
+            {
+                return Results.Json(
+                    new { error = $"Too many failed API key attempts. Retry after {Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds))}s." },
+                    statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
             if (!request.Headers.TryGetValue("X-Api-Key", out var supplied) || string.IsNullOrEmpty(requiredApiKey))
-                return false;
+            {
+                apiKeyLimiter.RecordFailure(clientKey);
+                AppLog.Warn("WebRemote", $"Unauthorized API request from {clientKey} (missing X-Api-Key).");
+                return Results.Unauthorized();
+            }
 
             var a = Encoding.UTF8.GetBytes(supplied.ToString());
             var b = Encoding.UTF8.GetBytes(requiredApiKey);
-            return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+            if (a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b))
+            {
+                apiKeyLimiter.Reset(clientKey);
+                return null;
+            }
+
+            apiKeyLimiter.RecordFailure(clientKey);
+            AppLog.Warn("WebRemote", $"Unauthorized API request from {clientKey} (invalid X-Api-Key).");
+            return Results.Unauthorized();
         }
 
         app.MapGet("/", () => Results.Content(BuildRemoteHtml(), "text/html", Encoding.UTF8));
@@ -263,19 +285,19 @@ public static class PlayoutRemoteHost
 
         app.MapGet("/api/playout/status", async (HttpRequest request) =>
         {
-            if (!IsAuthorized(request)) return Results.Unauthorized();
+            if (AuthorizeRequest(request) is { } failure) return failure;
             return Results.Ok(await bridge.GetStatusAsync().ConfigureAwait(false));
         });
 
         app.MapGet("/api/playout/playlist", (HttpRequest request) =>
         {
-            if (!IsAuthorized(request)) return Results.Unauthorized();
+            if (AuthorizeRequest(request) is { } failure) return failure;
             return Results.Ok(bridge.GetQueue());
         });
 
         app.MapPost("/api/playout/control", async (HttpRequest request, PlayoutControlCommand? command) =>
         {
-            if (!IsAuthorized(request)) return Results.Unauthorized();
+            if (AuthorizeRequest(request) is { } failure) return failure;
 
             if (command == null || string.IsNullOrWhiteSpace(command.Action))
             {

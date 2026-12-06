@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using InstaStream.Core.Domain;
 using InstaStream.Core.Interfaces;
@@ -100,6 +101,50 @@ public sealed class MediaScannerService : IMediaScanner
         }
     }
 
+    public async Task<IReadOnlyList<MediaItem>> ScanBatchAsync(
+        IEnumerable<string> filePaths,
+        bool analyzeLoudness = false,
+        int maxConcurrency = 0,
+        IProgress<(int Completed, int Total, string FileName)>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        var files = (filePaths ?? Array.Empty<string>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .ToList();
+        if (files.Count == 0)
+            return Array.Empty<MediaItem>();
+
+        int workers = maxConcurrency > 0 ? maxConcurrency : Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+        using var gate = new SemaphoreSlim(workers, workers);
+        var results = new MediaItem?[files.Count];
+        int completed = 0;
+
+        var tasks = Enumerable.Range(0, files.Count).Select(async idx =>
+        {
+            string path = files[idx];
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var item = await ScanAsync(path).ConfigureAwait(false);
+                if (analyzeLoudness && !item.IsMissing && !item.IsCorrupt && item.MediaType != MediaType.Image)
+                {
+                    await AnalyzeLoudnessAsync(item).ConfigureAwait(false);
+                }
+                results[idx] = item;
+            }
+            finally
+            {
+                gate.Release();
+                int done = Interlocked.Increment(ref completed);
+                progress?.Report((done, files.Count, Path.GetFileName(path)));
+            }
+        });
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+        return results.Where(r => r != null).Select(r => r!).ToList();
+    }
+
     public async Task<IEnumerable<MediaItem>> ScanFolderAsync(string folderPath, bool recursive)
     {
         if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
@@ -113,12 +158,7 @@ public sealed class MediaScannerService : IMediaScanner
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var results = new List<MediaItem>(files.Count);
-        foreach (var f in files)
-        {
-            results.Add(await ScanAsync(f).ConfigureAwait(false));
-        }
-        return results;
+        return await ScanBatchAsync(files, analyzeLoudness: false).ConfigureAwait(false);
     }
 
     public async Task<bool> GenerateThumbnailAsync(MediaItem item, string outputPath, TimeSpan position)

@@ -22,10 +22,12 @@ public partial class SettingsWindow : Window
 {
     private readonly ObservableCollection<HotkeyEditRow> _hotkeyRows = new();
     private readonly string _initialThemeKey;
-    private bool _suppressThemePreview = true;
+    private readonly double _initialPlaylistFontSize;
+    private bool _suppressLivePreview = true;
 
     public string ResultChannelName { get; private set; } = "Insta Stream";
     public string ResultThemeKey { get; private set; } = AppThemeManager.ClassicKey;
+    public double ResultPlaylistFontSize { get; private set; } = AppThemeManager.DefaultPlaylistFontSize;
     public DeckLinkVideoMode ResultVideoMode { get; private set; } = DeckLinkVideoMode.HD1080p25;
     public AspectRatioMode ResultAspectRatioMode { get; private set; } = AspectRatioMode.Letterbox;
     public int ResultScreenIndex { get; private set; } = 0;
@@ -49,18 +51,27 @@ public partial class SettingsWindow : Window
         int webPort,
         string apiKey,
         HotkeyService? hotkeyService = null,
-        UserSettings? operatorLock = null)
+        UserSettings? operatorLock = null,
+        double playlistFontSize = AppThemeManager.DefaultPlaylistFontSize)
     {
         InitializeComponent();
 
         _initialThemeKey = AppThemeManager.NormalizeThemeKey(channelSettings.Theme);
         ResultThemeKey = _initialThemeKey;
+        _initialPlaylistFontSize = AppThemeManager.NormalizePlaylistFontSize(playlistFontSize);
+        ResultPlaylistFontSize = _initialPlaylistFontSize;
 
         ThemeBox.ItemsSource = AppThemeManager.AvailableThemes;
         ThemeBox.DisplayMemberPath = nameof(AppThemeOption.DisplayName);
         ThemeBox.SelectedValuePath = nameof(AppThemeOption.Key);
         ThemeBox.SelectedValue = _initialThemeKey;
-        _suppressThemePreview = false;
+
+        PlaylistFontSizeSlider.Minimum = AppThemeManager.MinPlaylistFontSize;
+        PlaylistFontSizeSlider.Maximum = AppThemeManager.MaxPlaylistFontSize;
+        PlaylistFontSizeSlider.Value = _initialPlaylistFontSize;
+        UpdatePlaylistFontSizeLabel(_initialPlaylistFontSize);
+
+        _suppressLivePreview = false;
 
         VideoModeBox.ItemsSource = VideoModeCatalog.All;
         VideoModeBox.DisplayMemberPath = nameof(VideoModeSpec.DisplayName);
@@ -169,17 +180,39 @@ public partial class SettingsWindow : Window
 
     private void ThemeBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        if (_suppressThemePreview) return;
+        if (_suppressLivePreview) return;
         if (ThemeBox.SelectedValue is string key)
         {
             AppThemeManager.ApplyTheme(key);
         }
     }
 
+    private void PlaylistFontSizeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        double size = AppThemeManager.NormalizePlaylistFontSize(e.NewValue);
+        UpdatePlaylistFontSizeLabel(size);
+        if (_suppressLivePreview) return;
+        AppThemeManager.ApplyPlaylistFontSize(size);
+    }
+
+    private void ResetPlaylistFontSize_Click(object sender, RoutedEventArgs e)
+    {
+        PlaylistFontSizeSlider.Value = AppThemeManager.DefaultPlaylistFontSize;
+    }
+
+    private void UpdatePlaylistFontSizeLabel(double size)
+    {
+        if (PlaylistFontSizeValueText == null) return;
+        PlaylistFontSizeValueText.Text = Math.Abs(size - AppThemeManager.DefaultPlaylistFontSize) < 0.01
+            ? $"{size:0.#} pt (Default)"
+            : $"{size:0.#} pt";
+    }
+
     private void Save_Click(object sender, RoutedEventArgs e)
     {
         ResultChannelName = string.IsNullOrWhiteSpace(ChannelNameBox.Text) ? "Insta Stream" : ChannelNameBox.Text.Trim();
         ResultThemeKey = ThemeBox.SelectedValue is string tk ? AppThemeManager.NormalizeThemeKey(tk) : _initialThemeKey;
+        ResultPlaylistFontSize = AppThemeManager.NormalizePlaylistFontSize(PlaylistFontSizeSlider.Value);
         ResultVideoMode = VideoModeBox.SelectedValue is DeckLinkVideoMode vm ? vm : DeckLinkVideoMode.HD1080p25;
         ResultAspectRatioMode = AspectRatioBox.SelectedItem is AspectRatioMode am ? am : AspectRatioMode.Letterbox;
         ResultScreenIndex = MonitorsBox.SelectedItem is DisplayMonitorInfo mon ? mon.Index : 0;
@@ -209,6 +242,7 @@ public partial class SettingsWindow : Window
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
         AppThemeManager.ApplyTheme(_initialThemeKey);
+        AppThemeManager.ApplyPlaylistFontSize(_initialPlaylistFontSize);
         DialogResult = false;
         Close();
     }
@@ -218,6 +252,7 @@ public partial class SettingsWindow : Window
         if (DialogResult != true)
         {
             AppThemeManager.ApplyTheme(_initialThemeKey);
+            AppThemeManager.ApplyPlaylistFontSize(_initialPlaylistFontSize);
         }
         base.OnClosing(e);
     }

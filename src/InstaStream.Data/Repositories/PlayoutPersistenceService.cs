@@ -38,6 +38,7 @@ public sealed class PlayoutPersistenceService
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly FailedAttemptLimiter _pinAttemptLimiter = new(maxFailures: 5, cooldown: TimeSpan.FromSeconds(30));
 
     public PlayoutPersistenceService(IServiceScopeFactory scopeFactory)
     {
@@ -142,7 +143,9 @@ public sealed class PlayoutPersistenceService
                 .FirstOrDefaultAsync(p => p.Name == playlistName)
                 .ConfigureAwait(false);
 
-            if (playlist == null)
+            bool isNewPlaylist = playlist == null;
+            bool headerChanged = false;
+            if (isNewPlaylist)
             {
                 playlist = new Playlist
                 {
@@ -151,20 +154,20 @@ public sealed class PlayoutPersistenceService
                     AutoPlayNext = autoPlayNext
                 };
                 await db.Playlists.AddAsync(playlist).ConfigureAwait(false);
+                await db.SaveChangesAsync().ConfigureAwait(false);
+                headerChanged = true;
             }
-            else
+            else if (playlist!.Loop != loop || playlist.AutoPlayNext != autoPlayNext)
             {
                 playlist.Loop = loop;
                 playlist.AutoPlayNext = autoPlayNext;
-                playlist.ModifiedAt = DateTime.UtcNow;
-                db.PlaylistItems.RemoveRange(playlist.Items);
+                headerChanged = true;
             }
-
-            await db.SaveChangesAsync().ConfigureAwait(false);
 
             var validCgIds = (await db.CGTemplates.Select(t => t.Id).ToListAsync().ConfigureAwait(false)).ToHashSet();
             var mediaCache = new Dictionary<string, MediaItem>(StringComparer.OrdinalIgnoreCase);
             var assignedInMemoryIds = new HashSet<Guid>();
+            var targetEntries = new List<PlaylistItem>(itemSnapshot.Count);
             int order = 0;
 
             foreach (var source in itemSnapshot)
@@ -226,21 +229,76 @@ public sealed class PlayoutPersistenceService
                     ? source.CGTemplateId.Value
                     : null;
 
-                var newItem = new PlaylistItem
+                targetEntries.Add(new PlaylistItem
                 {
                     Id = Guid.NewGuid(),
-                    PlaylistId = playlist.Id,
+                    PlaylistId = playlist!.Id,
                     MediaItemId = dbMedia.Id,
                     Order = order++,
                     Transition = source.Transition,
                     TransitionDuration = source.TransitionDuration,
                     CGTemplateId = validCgId,
                     Notes = EncodeSlotNotes(source.Notes, source.MediaItem, source.FixedStartTime)
-                };
-                await db.PlaylistItems.AddAsync(newItem).ConfigureAwait(false);
+                });
             }
 
-            await db.SaveChangesAsync().ConfigureAwait(false);
+            bool anyRowChanged = false;
+            if (isNewPlaylist)
+            {
+                if (targetEntries.Count > 0)
+                {
+                    await db.PlaylistItems.AddRangeAsync(targetEntries).ConfigureAwait(false);
+                    anyRowChanged = true;
+                }
+            }
+            else
+            {
+                var existingRows = playlist!.Items.OrderBy(i => i.Order).ToList();
+                int sharedCount = Math.Min(existingRows.Count, targetEntries.Count);
+
+                for (int i = 0; i < sharedCount; i++)
+                {
+                    var existingRow = existingRows[i];
+                    var targetRow = targetEntries[i];
+
+                    if (existingRow.MediaItemId != targetRow.MediaItemId ||
+                        existingRow.Order != targetRow.Order ||
+                        existingRow.Transition != targetRow.Transition ||
+                        existingRow.TransitionDuration != targetRow.TransitionDuration ||
+                        existingRow.CGTemplateId != targetRow.CGTemplateId ||
+                        !string.Equals(existingRow.Notes, targetRow.Notes, StringComparison.Ordinal))
+                    {
+                        existingRow.MediaItemId = targetRow.MediaItemId;
+                        existingRow.Order = targetRow.Order;
+                        existingRow.Transition = targetRow.Transition;
+                        existingRow.TransitionDuration = targetRow.TransitionDuration;
+                        existingRow.CGTemplateId = targetRow.CGTemplateId;
+                        existingRow.Notes = targetRow.Notes;
+                        anyRowChanged = true;
+                    }
+                }
+
+                if (existingRows.Count > targetEntries.Count)
+                {
+                    db.PlaylistItems.RemoveRange(existingRows.Skip(targetEntries.Count));
+                    anyRowChanged = true;
+                }
+                else if (targetEntries.Count > existingRows.Count)
+                {
+                    await db.PlaylistItems.AddRangeAsync(targetEntries.Skip(existingRows.Count)).ConfigureAwait(false);
+                    anyRowChanged = true;
+                }
+            }
+
+            if (headerChanged || anyRowChanged)
+            {
+                playlist!.ModifiedAt = DateTime.UtcNow;
+            }
+
+            if (db.ChangeTracker.HasChanges())
+            {
+                await db.SaveChangesAsync().ConfigureAwait(false);
+            }
             await tx.CommitAsync().ConfigureAwait(false);
         }
         finally
@@ -546,7 +604,22 @@ public sealed class PlayoutPersistenceService
         if (pin == null) return false;
         var user = await GetOrCreateOperatorLockSettingsAsync().ConfigureAwait(false);
         if (string.IsNullOrEmpty(user.PasswordHash)) return true;
-        return VerifyOperatorPinHash(pin.Trim(), user.PasswordHash);
+
+        const string limiterKey = "OperatorPin";
+        if (_pinAttemptLimiter.IsBlocked(limiterKey, out var remaining))
+        {
+            AppLog.Warn("OperatorLock", $"Operator PIN temporarily locked out for {Math.Ceiling(remaining.TotalSeconds)}s after repeated failures.");
+            return false;
+        }
+
+        if (VerifyOperatorPinHash(pin.Trim(), user.PasswordHash))
+        {
+            _pinAttemptLimiter.Reset(limiterKey);
+            return true;
+        }
+
+        _pinAttemptLimiter.RecordFailure(limiterKey);
+        return false;
     }
 
     private const int PinPbkdf2Iterations = 100_000;

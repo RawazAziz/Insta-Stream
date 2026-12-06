@@ -1090,7 +1090,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             }
             _lastFrameSnapshot.CopyFrom(frame.Data, _lastFrameSnapshot.BufferSize);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLog.Warn("PlaybackEngine", "Capture frame snapshot failed.", ex);
+        }
     }
 
     private void CaptureDissolveSnapshotFromLast()
@@ -1150,7 +1153,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 dec?.Dispose();
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLog.Warn("PlaybackEngine", "Preload of next clip failed.", ex);
+        }
     }
 
     private async Task LogClipCompletionAsync(MediaItem item, PlaybackState endState, string? error = null)
@@ -1173,7 +1179,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             ErrorMessage = error
         };
 
-        try { await _playLogger.LogPlayAsync(entry).ConfigureAwait(false); } catch { }
+        try { await _playLogger.LogPlayAsync(entry).ConfigureAwait(false); }
+        catch (Exception ex) { AppLog.Warn("PlaybackEngine", "Failed writing As-Run play log.", ex); }
     }
 
     private async Task PumpAudioUntilAsync(TimeSpan targetTimestamp, CancellationToken token)

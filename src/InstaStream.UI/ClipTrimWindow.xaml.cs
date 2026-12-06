@@ -1,24 +1,63 @@
 using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using InstaStream.Core.Domain;
 using InstaStream.Core.Interfaces;
 using InstaStream.Engine.Playback;
 using InstaStream.UI.ViewModels;
 
 namespace InstaStream.UI;
 
+public sealed class TrimThumbnailSlot : INotifyPropertyChanged
+{
+    private BitmapSource? _thumbnail;
+
+    public TrimThumbnailSlot(double timestampSeconds, string label)
+    {
+        TimestampSeconds = timestampSeconds;
+        Label = label;
+        Tooltip = $"Jump to {label}";
+    }
+
+    public double TimestampSeconds { get; }
+    public string Label { get; }
+    public string Tooltip { get; }
+
+    public BitmapSource? Thumbnail
+    {
+        get => _thumbnail;
+        set
+        {
+            _thumbnail = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Thumbnail)));
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
 public partial class ClipTrimWindow : Window
 {
+    private const int ThumbnailStripCount = 8;
+
     private readonly PlaylistItemViewModel _itemVm;
     private readonly IMediaDecoderFactory _decoderFactory;
     private readonly bool _isLiveSource;
+    private readonly ObservableCollection<TrimThumbnailSlot> _thumbnailSlots = new();
 
     private IMediaDecoder? _decoder;
+    private WriteableBitmap? _previewBitmap;
     private readonly SemaphoreSlim _seekGate = new(1, 1);
     private CancellationTokenSource? _seekCts;
+    private CancellationTokenSource? _thumbCts;
     private volatile bool _closed;
     private bool _suppressSliderEvent;
     private double _frameRate = 25.0;
@@ -106,6 +145,10 @@ public partial class ClipTrimWindow : Window
             if (_decoder.HasVideo)
             {
                 await DecodeFrameAtAsync(_inPoint);
+                if (_sourceDuration > TimeSpan.FromMilliseconds(500))
+                {
+                    StartThumbnailStripLoad();
+                }
             }
         }
         catch (Exception ex)
@@ -122,6 +165,9 @@ public partial class ClipTrimWindow : Window
         _seekCts?.Cancel();
         _seekCts?.Dispose();
         _seekCts = null;
+        _thumbCts?.Cancel();
+        _thumbCts?.Dispose();
+        _thumbCts = null;
 
         _ = Task.Run(async () =>
         {
@@ -162,7 +208,10 @@ public partial class ClipTrimWindow : Window
             }
         }
         catch (OperationCanceledException) { }
-        catch { }
+        catch (Exception ex)
+        {
+            InstaStream.Core.Domain.AppLog.Warn("ClipTrimWindow", "Debounced preview decode failed.", ex);
+        }
     }
 
     private async Task DecodeFrameAtAsync(TimeSpan pos)
@@ -174,20 +223,37 @@ public partial class ClipTrimWindow : Window
             if (_closed || _decoder == null) return;
             await _decoder.SeekAsync(pos);
             using var frame = await _decoder.ReadNextFrameAsync();
-            if (!_closed && frame != null)
+            if (!_closed && frame != null && frame.Data != IntPtr.Zero && frame.Width > 0 && frame.Height > 0 && frame.Stride > 0)
             {
-                var bmp = MainWindowViewModel.CreateFrozenBitmapFromFrame(frame);
-                if (bmp != null)
+                if (_previewBitmap == null ||
+                    _previewBitmap.PixelWidth != frame.Width ||
+                    _previewBitmap.PixelHeight != frame.Height)
                 {
-                    PreviewImage.Source = bmp;
+                    _previewBitmap = new WriteableBitmap(
+                        frame.Width,
+                        frame.Height,
+                        96,
+                        96,
+                        PixelFormats.Bgra32,
+                        null);
+                    PreviewImage.Source = _previewBitmap;
                 }
+
+                _previewBitmap.WritePixels(
+                    new Int32Rect(0, 0, frame.Width, frame.Height),
+                    frame.Data,
+                    frame.Stride * frame.Height,
+                    frame.Stride);
             }
             if (!_closed)
             {
                 PlayheadTimeText.Text = FormatTimecode(pos);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            InstaStream.Core.Domain.AppLog.Warn("ClipTrimWindow", "Frame preview decode failed.", ex);
+        }
         finally
         {
             _seekGate.Release();
@@ -268,6 +334,27 @@ public partial class ClipTrimWindow : Window
         RefreshTrimBadges();
     }
 
+    private async void TimecodeBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        if (!TryReadTimecodeBoxes(out var err))
+        {
+            ValidationHintText.Text = err;
+            return;
+        }
+
+        ValidationHintText.Text = "Timecode updated.";
+        RefreshTrimBadges();
+        var target = ReferenceEquals(sender, OutPointBox)
+            ? (_hasValidOutPoint ? _outPoint : _sourceDuration)
+            : _inPoint;
+        if (target >= TimeSpan.Zero)
+        {
+            await JumpToAsync(target);
+        }
+    }
+
     private void TimecodeBox_LostFocus(object sender, RoutedEventArgs e)
     {
         if (TryReadTimecodeBoxes(out var err))
@@ -279,6 +366,101 @@ public partial class ClipTrimWindow : Window
         {
             ValidationHintText.Text = err;
         }
+    }
+
+    private async void ThumbnailSlot_Click(object sender, RoutedEventArgs e)
+    {
+        if (_closed || sender is not Button btn || btn.Tag is not double seconds) return;
+        await JumpToAsync(TimeSpan.FromSeconds(seconds));
+    }
+
+    private void StartThumbnailStripLoad()
+    {
+        if (_closed || _sourceDuration <= TimeSpan.Zero) return;
+
+        _thumbnailSlots.Clear();
+        for (int i = 0; i < ThumbnailStripCount; i++)
+        {
+            double frac = (i + 0.5) / ThumbnailStripCount;
+            var ts = TimeSpan.FromSeconds(_sourceDuration.TotalSeconds * frac);
+            _thumbnailSlots.Add(new TrimThumbnailSlot(ts.TotalSeconds, FormatWholeHours(ts)));
+        }
+
+        ThumbnailStripItems.ItemsSource = _thumbnailSlots;
+        ThumbnailProgressBar.Minimum = 0;
+        ThumbnailProgressBar.Maximum = ThumbnailStripCount;
+        ThumbnailProgressBar.Value = 0;
+        ThumbnailProgressBar.Visibility = Visibility.Visible;
+        ThumbnailStripHost.Visibility = Visibility.Visible;
+
+        _thumbCts?.Cancel();
+        _thumbCts?.Dispose();
+        _thumbCts = new CancellationTokenSource();
+        var token = _thumbCts.Token;
+        string filePath = _itemVm.MediaItem.FilePath;
+        var timestamps = new TimeSpan[ThumbnailStripCount];
+        for (int i = 0; i < ThumbnailStripCount; i++)
+        {
+            timestamps[i] = TimeSpan.FromSeconds(_thumbnailSlots[i].TimestampSeconds);
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var thumbDecoder = _decoderFactory.CreateDecoder(filePath);
+                if (!await thumbDecoder.OpenAsync(filePath, token).ConfigureAwait(false) || !thumbDecoder.HasVideo)
+                    return;
+
+                for (int i = 0; i < timestamps.Length && !token.IsCancellationRequested && !_closed; i++)
+                {
+                    await thumbDecoder.SeekAsync(timestamps[i], token).ConfigureAwait(false);
+                    using var frame = await thumbDecoder.ReadNextFrameAsync(token).ConfigureAwait(false);
+                    BitmapSource? thumb = CreateScaledFrozenThumbnail(frame);
+                    int slotIndex = i;
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (_closed || token.IsCancellationRequested) return;
+                        if (thumb != null && slotIndex < _thumbnailSlots.Count)
+                        {
+                            _thumbnailSlots[slotIndex].Thumbnail = thumb;
+                        }
+                        ThumbnailProgressBar.Value = slotIndex + 1;
+                    });
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("ClipTrimWindow", "Thumbnail strip generation failed.", ex);
+            }
+            finally
+            {
+                try
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!_closed)
+                        {
+                            ThumbnailProgressBar.Visibility = Visibility.Collapsed;
+                        }
+                    });
+                }
+                catch { }
+            }
+        }, token);
+    }
+
+    private static BitmapSource? CreateScaledFrozenThumbnail(IFrame? frame)
+    {
+        var full = frame != null ? MainWindowViewModel.CreateFrozenBitmapFromFrame(frame) : null;
+        if (full == null) return null;
+        if (full.PixelWidth <= 160) return full;
+
+        double scale = 160.0 / full.PixelWidth;
+        var scaled = new TransformedBitmap(full, new ScaleTransform(scale, scale));
+        scaled.Freeze();
+        return scaled;
     }
 
     private bool TryReadTimecodeBoxes(out string error)

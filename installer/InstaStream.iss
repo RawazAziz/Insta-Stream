@@ -1,8 +1,8 @@
 ; Insta Stream 1.0 Broadcast Playout & Live NDI Automation Console - Windows Setup Script
 
 #define AppName "Insta Stream"
-#define AppVersion "1.0.4"
-#define AppFullVersion "1.0.4.0"
+#define AppVersion "1.0.5"
+#define AppFullVersion "1.0.5.0"
 #define AppPublisher "Rawaz"
 #define AppContact "rawazaziz8@gmail.com"
 #define AppExeName "InstaStream.UI.exe"
@@ -38,12 +38,13 @@ WizardImageFile=assets\wizard-large.bmp
 WizardSmallImageFile=assets\wizard-small.bmp
 WizardImageStretch=yes
 OutputDir=output
-OutputBaseFilename=InstaStreamSetup-1.0.4-x64
-Compression=lzma2/fast
+OutputBaseFilename=InstaStreamSetup-1.0.5-x64
+Compression=lzma2/normal
 SolidCompression=no
 CloseApplications=yes
 RestartApplications=yes
 DisableWelcomePage=no
+LicenseFile=..\LICENSE.txt
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -64,11 +65,13 @@ Name: "firewallrule"; Description: "Allow LAN Web Remote Console (TCP port 5080)
 
 [Files]
 Source: "staging\app\*"; Excludes: "ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: core
+Source: "..\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion; Components: core
 Source: "staging\app\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: ffmpeg
 Source: "prereqs\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Components: vcredist; Check: NeedsVcRedistX64
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; Comment: "Launch Insta Stream 1.0 Broadcast Playout Console"
+Name: "{group}\License Agreement"; Filename: "{app}\LICENSE.txt"; Comment: "Insta Stream Software License Agreement"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon; Comment: "Insta Stream 1.0 Broadcast Playout Console"
 
