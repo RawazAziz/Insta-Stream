@@ -173,6 +173,7 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty] private PlaylistItemViewModel? _selectedItem;
     [ObservableProperty] private int _selectedItemsCount = 0;
     [ObservableProperty] private string _selectedCountBadge = string.Empty;
+    [ObservableProperty] private string _selectedSummaryTooltip = string.Empty;
     [ObservableProperty] private bool _hasClipboardItems = false;
     [ObservableProperty] private int _clipboardCount = 0;
     [ObservableProperty] private string _currentPlaylistName = "Main Rundown";
@@ -1344,6 +1345,7 @@ public partial class MainWindowViewModel : ObservableObject
             }
         }
         PlaylistTotalDisplay = $"{total:hh\\:mm\\:ss} ({PlaylistItems.Count} item{(PlaylistItems.Count == 1 ? "" : "s")})";
+        RefreshSelectedSummary();
         UpdatePredictedAirTimes();
         UpdatePlayoutStatusHud();
     }
@@ -1905,8 +1907,50 @@ public partial class MainWindowViewModel : ObservableObject
             _selectedItems.Sort((a, b) => a.Index.CompareTo(b.Index));
         }
 
+        RefreshSelectedSummary();
+    }
+
+    private void RefreshSelectedSummary()
+    {
+        for (int i = _selectedItems.Count - 1; i >= 0; i--)
+        {
+            if (!PlaylistItems.Contains(_selectedItems[i]))
+            {
+                _selectedItems.RemoveAt(i);
+            }
+        }
+
         SelectedItemsCount = _selectedItems.Count;
-        SelectedCountBadge = SelectedItemsCount > 1 ? $"{SelectedItemsCount} SELECTED" : string.Empty;
+        if (SelectedItemsCount <= 1)
+        {
+            SelectedCountBadge = string.Empty;
+            SelectedSummaryTooltip = string.Empty;
+            return;
+        }
+
+        var selectedDur = TimeSpan.Zero;
+        bool hasLive = false;
+        foreach (var vm in _selectedItems)
+        {
+            if (IsUnboundedLiveItem(vm))
+            {
+                hasLive = true;
+            }
+            else if (vm.MediaItem.IsValid)
+            {
+                selectedDur += vm.EffectiveDuration;
+            }
+        }
+
+        string durText = FormatHudDuration(selectedDur);
+        if (hasLive)
+        {
+            durText += " + LIVE";
+        }
+
+        SelectedCountBadge = $"{SelectedItemsCount} SELECTED • {durText}";
+        int totalMins = (int)selectedDur.TotalMinutes;
+        SelectedSummaryTooltip = $"{SelectedItemsCount} clips selected — Combined duration: {durText} ({totalMins}m {selectedDur.Seconds:D2}s)";
     }
 
     private List<PlaylistItemViewModel> GetTargetItems()
