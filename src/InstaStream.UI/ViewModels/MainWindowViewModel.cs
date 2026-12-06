@@ -158,12 +158,23 @@ public partial class MainWindowViewModel : ObservableObject
 
     // Playlist & Selected Item Trim / Gain / Transition / Audio Track
     private readonly List<PlaylistItemViewModel> _selectedItems = new();
+    private readonly List<PlaylistClipboardEntry> _clipboardItems = new();
     public IReadOnlyList<PlaylistItemViewModel> SelectedItems => _selectedItems;
+
+    private sealed record PlaylistClipboardEntry(
+        MediaItem Media,
+        TransitionType Transition,
+        TimeSpan TransitionDuration,
+        Guid? CgTemplateId,
+        string CgTemplateName,
+        TimeSpan? FixedStartTime);
 
     [ObservableProperty] private ObservableCollection<PlaylistItemViewModel> _playlistItems = new();
     [ObservableProperty] private PlaylistItemViewModel? _selectedItem;
     [ObservableProperty] private int _selectedItemsCount = 0;
     [ObservableProperty] private string _selectedCountBadge = string.Empty;
+    [ObservableProperty] private bool _hasClipboardItems = false;
+    [ObservableProperty] private int _clipboardCount = 0;
     [ObservableProperty] private string _currentPlaylistName = "Main Rundown";
     [ObservableProperty] private string _newPlaylistNameInput = string.Empty;
     [ObservableProperty] private ObservableCollection<string> _savedPlaylistNames = new();
@@ -278,6 +289,10 @@ public partial class MainWindowViewModel : ObservableObject
     public ICommand AddLiveSourceCommand { get; }
     public ICommand AddTestPatternCommand { get; }
     public ICommand RemoveMediaCommand { get; }
+    public ICommand CopyMediaCommand { get; }
+    public ICommand CutMediaCommand { get; }
+    public ICommand PasteMediaCommand { get; }
+    public ICommand DuplicateMediaCommand { get; }
     public ICommand MoveUpCommand { get; }
     public ICommand MoveDownCommand { get; }
     public ICommand ClearPlaylistCommand { get; }
@@ -376,6 +391,10 @@ public partial class MainWindowViewModel : ObservableObject
         AddLiveSourceCommand = new AsyncRelayCommand(AddLiveSourceAsync);
         AddTestPatternCommand = new RelayCommand(AddTestPattern);
         RemoveMediaCommand = new AsyncRelayCommand(RemoveMediaAsync);
+        CopyMediaCommand = new RelayCommand(CopySelectedMedia);
+        CutMediaCommand = new AsyncRelayCommand(CutSelectedMediaAsync);
+        PasteMediaCommand = new AsyncRelayCommand(PasteMediaAsync);
+        DuplicateMediaCommand = new AsyncRelayCommand(DuplicateSelectedMediaAsync);
         MoveUpCommand = new RelayCommand(MoveUp);
         MoveDownCommand = new RelayCommand(MoveDown);
         ClearPlaylistCommand = new AsyncRelayCommand(ClearPlaylistAsync);
@@ -1947,6 +1966,132 @@ public partial class MainWindowViewModel : ObservableObject
         StatusText = targets.Count == 1
             ? $"Removed item: {targets[0].MediaItem.Name}"
             : $"Removed {targets.Count} selected items.";
+    }
+
+    public void CopySelectedMedia()
+    {
+        var targets = GetTargetItems();
+        if (targets.Count == 0)
+        {
+            StatusText = "Select one or more clips to copy.";
+            return;
+        }
+
+        StoreClipboardEntries(targets, preserveFixedStart: false);
+        StatusText = targets.Count == 1
+            ? $"Copied '{targets[0].MediaItem.Name}' to clipboard (Ctrl+V to paste)."
+            : $"Copied {targets.Count} clips to clipboard (Ctrl+V to paste).";
+    }
+
+    public async Task CutSelectedMediaAsync()
+    {
+        if (!CheckUnlocked("cut playlist item")) return;
+        var targets = GetTargetItems();
+        if (targets.Count == 0)
+        {
+            StatusText = "Select one or more clips to cut.";
+            return;
+        }
+
+        StoreClipboardEntries(targets, preserveFixedStart: true);
+        int count = targets.Count;
+        string firstName = targets[0].MediaItem.Name;
+        await RemoveMediaAsync();
+        StatusText = count == 1
+            ? $"Cut '{firstName}' to clipboard (Ctrl+V to paste)."
+            : $"Cut {count} clips to clipboard (Ctrl+V to paste).";
+    }
+
+    public Task PasteMediaAsync()
+    {
+        if (!CheckUnlocked("paste playlist item")) return Task.CompletedTask;
+        if (_clipboardItems.Count == 0)
+        {
+            StatusText = "Clipboard is empty. Copy or Cut a clip first (Ctrl+C / Ctrl+X).";
+            return Task.CompletedTask;
+        }
+
+        return InsertClonedEntriesAsync(_clipboardItems, "Pasted");
+    }
+
+    public Task DuplicateSelectedMediaAsync()
+    {
+        if (!CheckUnlocked("duplicate playlist item")) return Task.CompletedTask;
+        var targets = GetTargetItems();
+        if (targets.Count == 0)
+        {
+            StatusText = "Select one or more clips to duplicate.";
+            return Task.CompletedTask;
+        }
+
+        var entries = targets.Select(t => CreateClipboardEntry(t, preserveFixedStart: false)).ToList();
+        return InsertClonedEntriesAsync(entries, "Duplicated");
+    }
+
+    private void StoreClipboardEntries(IReadOnlyList<PlaylistItemViewModel> targets, bool preserveFixedStart)
+    {
+        _clipboardItems.Clear();
+        foreach (var target in targets)
+        {
+            _clipboardItems.Add(CreateClipboardEntry(target, preserveFixedStart));
+        }
+        ClipboardCount = _clipboardItems.Count;
+        HasClipboardItems = _clipboardItems.Count > 0;
+    }
+
+    private static PlaylistClipboardEntry CreateClipboardEntry(PlaylistItemViewModel source, bool preserveFixedStart)
+    {
+        var clonedMedia = source.MediaItem.Clone();
+        clonedMedia.Id = Guid.NewGuid();
+        return new PlaylistClipboardEntry(
+            clonedMedia,
+            source.Transition,
+            source.TransitionDuration,
+            source.CgTemplateId,
+            source.CgTemplateName,
+            preserveFixedStart ? source.FixedStartTime : null);
+    }
+
+    private async Task InsertClonedEntriesAsync(IReadOnlyList<PlaylistClipboardEntry> entries, string actionVerb)
+    {
+        if (entries.Count == 0) return;
+
+        int insertIndex = ResolveInsertionIndex();
+        int landingSlot = insertIndex + 1;
+        var inserted = new List<PlaylistItemViewModel>(entries.Count);
+
+        foreach (var entry in entries)
+        {
+            var mediaCopy = entry.Media.Clone();
+            mediaCopy.Id = Guid.NewGuid();
+            var vm = new PlaylistItemViewModel(
+                mediaCopy,
+                insertIndex,
+                entry.Transition,
+                entry.TransitionDuration,
+                entry.CgTemplateId,
+                entry.CgTemplateName,
+                entry.FixedStartTime);
+            insertIndex = InsertAtCursor(vm, insertIndex);
+            inserted.Add(vm);
+        }
+
+        ReorderIndices();
+        UpdatePlaylistTotals();
+        UpdateNextItem();
+        await SyncEnginePlaylistAsync();
+        await PersistPlaylistSafeAsync();
+        UpdatePlaceholder();
+
+        if (inserted.Count > 0)
+        {
+            SelectedItem = inserted[0];
+            SetSelectedItems(inserted);
+        }
+
+        StatusText = inserted.Count == 1
+            ? $"{actionVerb} '{inserted[0].MediaItem.Name}' at slot #{landingSlot}."
+            : $"{actionVerb} {inserted.Count} clips starting at slot #{landingSlot}.";
     }
 
     public void MoveUp()

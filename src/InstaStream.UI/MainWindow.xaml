@@ -662,6 +662,11 @@
                     <MenuItem x:Name="ClearFixedStartMenuItem" Header="Clear Fixed Start Time" Command="{Binding ClearSelectedFixedStartCommand}"/>
                     <MenuItem x:Name="InsertBelowMenuItem" Header="Insert Media Below This Row..." Command="{Binding AddMediaCommand}"/>
                     <Separator/>
+                    <MenuItem x:Name="CopyMenuItem" Header="Copy" InputGestureText="Ctrl+C" Command="{Binding CopyMediaCommand}"/>
+                    <MenuItem x:Name="CutMenuItem" Header="Cut" InputGestureText="Ctrl+X" Command="{Binding CutMediaCommand}"/>
+                    <MenuItem x:Name="PasteMenuItem" Header="Paste Below" InputGestureText="Ctrl+V" Command="{Binding PasteMediaCommand}"/>
+                    <MenuItem x:Name="DuplicateMenuItem" Header="Duplicate" InputGestureText="Ctrl+D" Command="{Binding DuplicateMediaCommand}"/>
+                    <Separator/>
                     <MenuItem x:Name="TrimClipMenuItem" Header="Trim Video (In / Out Editor)..." Command="{Binding EditSelectedClipTrimCommand}" FontWeight="SemiBold"/>
                     <MenuItem x:Name="ResetTrimMenuItem" Header="Reset / Clear Trim" Command="{Binding ClearTrimCommand}"/>
                     <Separator/>

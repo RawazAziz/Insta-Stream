@@ -38,27 +38,49 @@ public partial class MainWindow : Window
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
-        if (e.Key == Key.Delete &&
+        bool notEditingText =
             e.OriginalSource is not TextBoxBase &&
             e.OriginalSource is not PasswordBox &&
             e.OriginalSource is not ComboBox &&
             e.OriginalSource is not ComboBoxItem &&
-            e.OriginalSource is not MenuItem &&
-            RundownGrid.IsKeyboardFocusWithin &&
-            DataContext is MainWindowViewModel vm &&
-            (vm.SelectedItemsCount > 0 || vm.SelectedItem != null))
+            e.OriginalSource is not MenuItem;
+
+        if (notEditingText && DataContext is MainWindowViewModel vm)
         {
-            _ = vm.RemoveMediaAsync();
-            e.Handled = true;
-            return;
+            if (Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                switch (e.Key)
+                {
+                    case Key.C:
+                        vm.CopySelectedMedia();
+                        e.Handled = true;
+                        return;
+                    case Key.X:
+                        _ = vm.CutSelectedMediaAsync();
+                        e.Handled = true;
+                        return;
+                    case Key.V:
+                        _ = PasteAndSelectAsync(vm);
+                        e.Handled = true;
+                        return;
+                    case Key.D:
+                        _ = DuplicateAndSelectAsync(vm);
+                        e.Handled = true;
+                        return;
+                }
+            }
+
+            if (e.Key == Key.Delete &&
+                RundownGrid.IsKeyboardFocusWithin &&
+                (vm.SelectedItemsCount > 0 || vm.SelectedItem != null))
+            {
+                _ = vm.RemoveMediaAsync();
+                e.Handled = true;
+                return;
+            }
         }
 
-        if (_hotkeyService != null &&
-            e.OriginalSource is not TextBoxBase &&
-            e.OriginalSource is not PasswordBox &&
-            e.OriginalSource is not ComboBox &&
-            e.OriginalSource is not ComboBoxItem &&
-            e.OriginalSource is not MenuItem)
+        if (_hotkeyService != null && notEditingText)
         {
             if (_hotkeyService.TryDispatchKey(e.Key, Keyboard.Modifiers))
             {
@@ -67,6 +89,24 @@ public partial class MainWindow : Window
             }
         }
         base.OnPreviewKeyDown(e);
+    }
+
+    private async Task PasteAndSelectAsync(MainWindowViewModel vm)
+    {
+        await vm.PasteMediaAsync();
+        if (vm.SelectedItems.Count > 0)
+        {
+            RestoreGridSelection(vm.SelectedItems);
+        }
+    }
+
+    private async Task DuplicateAndSelectAsync(MainWindowViewModel vm)
+    {
+        await vm.DuplicateSelectedMediaAsync();
+        if (vm.SelectedItems.Count > 0)
+        {
+            RestoreGridSelection(vm.SelectedItems);
+        }
     }
 
     private void SeekSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -423,6 +463,8 @@ public partial class MainWindow : Window
             "  F6           : Cue Selected Clip & Hold Frame\n" +
             "  F7           : Stop Output (Keep Queue)\n" +
             "  F8               : Next Clip\n" +
+            "  Ctrl+C / Ctrl+X  : Copy / Cut Selected Clip(s)\n" +
+            "  Ctrl+V / Ctrl+D  : Paste Below / Duplicate Clip(s)\n" +
             "  Del              : Remove Selected Clip(s)\n" +
             "  Right-Click Jump : Cue & Play Row Immediately",
             "Keyboard Shortcuts - Insta Stream",
@@ -990,6 +1032,11 @@ public partial class MainWindow : Window
 
         JumpMenuItem.IsEnabled = single;
         SendToPvwMenuItem.IsEnabled = single;
+        CopyMenuItem.Header = single ? "Copy" : $"Copy ({count} clips)";
+        CutMenuItem.Header = single ? "Cut" : $"Cut ({count} clips)";
+        PasteMenuItem.IsEnabled = vm.HasClipboardItems;
+        PasteMenuItem.Header = vm.ClipboardCount > 1 ? $"Paste {vm.ClipboardCount} Clips Below" : "Paste Below";
+        DuplicateMenuItem.Header = single ? "Duplicate" : $"Duplicate ({count} clips)";
         SetFixedStartMenuItem.IsEnabled = single;
         SetFixedStartMenuItem.Header = single && selectedItems[0].FixedStartTime is TimeSpan fixedTime
             ? $"Change Fixed Start Time ({fixedTime:hh\\:mm\\:ss})..."
