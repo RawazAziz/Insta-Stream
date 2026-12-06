@@ -380,9 +380,22 @@ public sealed class NdiOutputService : INdiOutputService
             }
         }
 
+        var sdkDir = Environment.GetEnvironmentVariable("NDI_SDK_DIR");
+        if (!string.IsNullOrWhiteSpace(sdkDir))
+        {
+            candidates.Add(Path.Combine(sdkDir, "Bin", "x64", "Processing.NDI.Lib.x64.dll"));
+            candidates.Add(Path.Combine(sdkDir, "Bin", "x64", "Processing.NDI.Lib.dll"));
+        }
+
         candidates.Add(@"C:\Program Files\NDI\NDI 6 Runtime\v6\Processing.NDI.Lib.x64.dll");
-        candidates.Add(@"C:\Program Files\NDI\NDI 5 Runtime\v5\Processing.NDI.Lib.x64.dll");
         candidates.Add(@"C:\Program Files\NDI\NDI 6 Tools\Runtime\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\Program Files\NDI\NDI 6 SDK\Bin\x64\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\Program Files\NDI\NDI 5 Runtime\v5\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\Program Files\NDI\NDI 5 Tools\Runtime\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\Program Files\NDI\NDI 5 SDK\Bin\x64\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\Program Files\NDI\NDI 4 Runtime\v4\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\Program Files\obs-studio\obs-plugins\64bit\Processing.NDI.Lib.x64.dll");
+        candidates.Add(@"C:\ProgramData\obs-studio\plugins\distroav\bin\64bit\Processing.NDI.Lib.x64.dll");
         candidates.Add(@"C:\Program Files (x86)\vMix\ndi\x64\Processing.NDI.Lib.dll");
 
         foreach (var path in candidates)

@@ -9,6 +9,18 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/RawazAziz/Insta-Stream/releases">
+    <img src="https://img.shields.io/github/downloads/RawazAziz/Insta-Stream/total?label=Downloads&style=for-the-badge&color=2b7fd4" alt="Total Downloads" />
+  </a>
+  <a href="https://github.com/RawazAziz/Insta-Stream/releases/latest">
+    <img src="https://img.shields.io/github/v/release/RawazAziz/Insta-Stream?label=Version&style=for-the-badge&color=1e6b42" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/RawazAziz/Insta-Stream/stargazers">
+    <img src="https://img.shields.io/github/stars/RawazAziz/Insta-Stream?style=for-the-badge&color=d98218" alt="GitHub Stars" />
+  </a>
+</p>
+
+<p align="center">
   <a href="https://github.com/RawazAziz/Insta-Stream/blob/master/promo/InstaStream_Promo_16x9_60s.mp4">
     <img src="promo/InstaStream_Promo_Preview.gif" width="800" alt="Insta Stream 60s Promo Video Preview" />
   </a>
@@ -52,7 +64,7 @@
 - **SDK:** [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (`net8.0-windows10.0.17763.0`)
 - **Optional Runtime Tools:**
   - `ffmpeg.exe` on `PATH` (or alongside the app executable) for network stream decoding and RGBA `.mov` CG overlays
-  - [NDI Runtime](https://ndi.video/tools/) for LAN NDI input/output
+  - *(Optional if NDI DLL is not bundled)* [NDI Tools / Runtime](https://ndi.video/tools/) for LAN NDI input/output (`NDI®` is a registered trademark of Vizrt NDI AB — https://ndi.video)
   - [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only required to compile the Windows installer)
 
 ## Build & Run

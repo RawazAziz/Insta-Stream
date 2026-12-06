@@ -65,7 +65,11 @@
 
                         <CheckBox x:Name="ResumeAfterCrashCheck" Content="Auto-Resume On-Air Rundown &amp; Position After Crash / Power Loss" Margin="0,0,0,8"/>
 
-                        <TextBlock Text="SDI / DeckLink Hardware: Simulated Only (No verified hardware COM driver)" Foreground="#6C7585" FontSize="10.5" FontStyle="Italic"/>
+                        <TextBlock Text="SDI / DeckLink Hardware: Simulated Only (No verified hardware COM driver)" Foreground="#6C7585" FontSize="10.5" FontStyle="Italic" Margin="0,0,0,4"/>
+                        <TextBlock Foreground="#8E97A6" FontSize="10.5" TextWrapping="Wrap">
+                            <Run Text="NDI® is a registered trademark of Vizrt NDI AB — "/>
+                            <Hyperlink NavigateUri="https://ndi.video" RequestNavigate="NdiLink_RequestNavigate" Foreground="#7AB8F5">ndi.video</Hyperlink>
+                        </TextBlock>
                     </StackPanel>
                 </Border>
 

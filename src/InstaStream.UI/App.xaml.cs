@@ -130,6 +130,27 @@ public partial class App : Application
             await RestartWebRemoteAsync(vm);
 
             vm.OpenSettingsRequested = () => OpenSettingsDialogAsync(mainWindow, vm, persistence, outputDevice, cgEngine, ndiOutput);
+            vm.NdiRuntimeMissingPromptRequested = () =>
+            {
+                var answer = MessageBox.Show(
+                    mainWindow,
+                    "NDI® Runtime (Processing.NDI.Lib.x64.dll) was not detected on this PC.\n\nWould you like to open https://ndi.video/tools/ to download the free NDI Tools / Runtime?",
+                    "NDI® Runtime Not Found",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Information);
+                if (answer == MessageBoxResult.Yes)
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("https://ndi.video/tools/") { UseShellExecute = true });
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn("NDI", "Failed opening https://ndi.video/tools/", ex);
+                    }
+                }
+                return Task.CompletedTask;
+            };
             vm.OutputVideoModeChangedRequested = async mode =>
             {
                 var chSettings = await persistence.GetChannelSettingsAsync();

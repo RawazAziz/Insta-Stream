@@ -268,6 +268,7 @@ public partial class MainWindowViewModel : ObservableObject
     public Action<bool>? FollowOnAirPreferenceChanged { get; set; }
     public event EventHandler<PlaylistItemViewModel>? FollowOnAirRequested;
     public Func<Task>? OpenSettingsRequested { get; set; }
+    public Func<Task>? NdiRuntimeMissingPromptRequested { get; set; }
     public Func<DeckLinkVideoMode, Task>? OutputVideoModeChangedRequested { get; set; }
     public Action<bool, int>? FullscreenOutputRequested { get; set; }
     public Func<string, Task<bool>>? OperatorUnlockPromptRequested { get; set; }
@@ -1181,6 +1182,16 @@ public partial class MainWindowViewModel : ObservableObject
     public void ToggleNdi()
     {
         if (_ndiOutput == null) return;
+        if (!_ndiOutput.IsAvailable && !_ndiOutput.Initialize())
+        {
+            RefreshOutputStatuses();
+            StatusText = _ndiOutput.StatusMessage;
+            if (NdiRuntimeMissingPromptRequested != null)
+            {
+                _ = NdiRuntimeMissingPromptRequested();
+            }
+            return;
+        }
         _ndiOutput.SetEnabled(!_ndiOutput.IsEnabled);
         RefreshOutputStatuses();
         StatusText = _ndiOutput.StatusMessage;

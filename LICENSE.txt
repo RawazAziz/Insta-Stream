@@ -49,8 +49,9 @@ governed by their own respective licenses:
   - NAudio (MIT License)
   - FFmpeg (ffmpeg.exe, when bundled via installer or supplied by the user —
     licensed under the GNU LGPL/GPL per FFmpeg's build terms)
-  - NewTek / Vizrt NDI Runtime (dynamically loaded only if installed on your
-    system; governed by Vizrt NDI SDK/Runtime license terms)
+  - NewTek / Vizrt NDI Runtime (Processing.NDI.Lib.x64.dll — NDI(R) is a
+    registered trademark of Vizrt NDI AB, https://ndi.video; governed by
+    Vizrt NDI SDK / Runtime license terms)
 
 5. NO WARRANTY ("AS IS")
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR

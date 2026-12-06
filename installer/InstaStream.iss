@@ -110,7 +110,10 @@ begin
   Result :=
     FileExists(ExpandConstant('{commonpf64}\NDI\NDI 6 Runtime\v6\Processing.NDI.Lib.x64.dll')) or
     FileExists(ExpandConstant('{commonpf64}\NDI\NDI 5 Runtime\v5\Processing.NDI.Lib.x64.dll')) or
+    FileExists(ExpandConstant('{commonpf64}\NDI\NDI 4 Runtime\v4\Processing.NDI.Lib.x64.dll')) or
     FileExists(ExpandConstant('{commonpf64}\NDI\NDI 6 Tools\Runtime\Processing.NDI.Lib.x64.dll')) or
+    FileExists(ExpandConstant('{commonpf64}\NDI\NDI 5 Tools\Runtime\Processing.NDI.Lib.x64.dll')) or
+    FileExists(ExpandConstant('{commonpf64}\NDI\NDI 6 SDK\Bin\x64\Processing.NDI.Lib.x64.dll')) or
     FileExists(ExpandConstant('{commonpf32}\vMix\ndi\x64\Processing.NDI.Lib.dll'));
 end;
 
@@ -134,10 +137,14 @@ begin
     S := S + Space + '- Visual C++ 2015-2022 x64 Runtime: Will be installed automatically' + NewLine
   else
     S := S + Space + '- Visual C++ 2015-2022 x64 Runtime: Already installed on this PC' + NewLine;
+#ifexist "staging\app\Processing.NDI.Lib.x64.dll"
+  S := S + Space + '- NDI Runtime (Vizrt): Bundled (Processing.NDI.Lib.x64.dll)' + NewLine;
+#else
   if IsNdiRuntimePresent() then
-    S := S + Space + '- NDI Runtime: Detected and ready' + NewLine
+    S := S + Space + '- NDI Runtime (Vizrt): Detected on this PC and ready' + NewLine
   else
-    S := S + Space + '- NDI Runtime: Optional (install NDI Tools/Runtime for LAN NDI hardware/vMix)' + NewLine;
+    S := S + Space + '- NDI Runtime (Vizrt): Optional (download from https://ndi.video/tools/)' + NewLine;
+#endif
 
   Result := S;
 end;

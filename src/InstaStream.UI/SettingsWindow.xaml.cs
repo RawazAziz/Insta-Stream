@@ -178,6 +178,19 @@ public partial class SettingsWindow : Window
             WatchFolderBox.Text = dlg.FolderName;
     }
 
+    private void NdiLink_RequestNavigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            InstaStream.Core.Domain.AppLog.Warn("SettingsWindow", "Failed opening NDI website link.", ex);
+        }
+        e.Handled = true;
+    }
+
     private void ThemeBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         if (_suppressLivePreview) return;

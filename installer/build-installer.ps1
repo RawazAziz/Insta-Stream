@@ -1,6 +1,7 @@
 param(
     [string]$Configuration = "Release",
-    [string]$FfmpegPath = ""
+    [string]$FfmpegPath = "",
+    [string]$NdiDllPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,10 +10,14 @@ $stagingApp = Join-Path $PSScriptRoot "staging\app"
 $prereqsDir = Join-Path $PSScriptRoot "prereqs"
 $vcRedist = Join-Path $prereqsDir "vc_redist.x64.exe"
 $prereqFfmpeg = Join-Path $prereqsDir "ffmpeg.exe"
+$prereqNdiDll = Join-Path $prereqsDir "Processing.NDI.Lib.x64.dll"
 
 New-Item -ItemType Directory -Force -Path $prereqsDir | Out-Null
 if ((Test-Path (Join-Path $stagingApp "ffmpeg.exe")) -and -not (Test-Path $prereqFfmpeg)) {
     Copy-Item (Join-Path $stagingApp "ffmpeg.exe") $prereqFfmpeg -Force
+}
+if ((Test-Path (Join-Path $stagingApp "Processing.NDI.Lib.x64.dll")) -and -not (Test-Path $prereqNdiDll)) {
+    Copy-Item (Join-Path $stagingApp "Processing.NDI.Lib.x64.dll") $prereqNdiDll -Force
 }
 
 Write-Host "==> Publishing InstaStream.UI ($Configuration, win-x64, self-contained)..."
@@ -46,6 +51,26 @@ if ($resolvedFfmpeg) {
     Copy-Item $resolvedFfmpeg (Join-Path $stagingApp "ffmpeg.exe") -Force
 } else {
     Write-Warning "ffmpeg.exe not found locally; installer 'ffmpeg' component requires ffmpeg.exe in staging."
+}
+
+$ndiCandidates = @(
+    $NdiDllPath,
+    $env:NDI_DLL_PATH,
+    $prereqNdiDll,
+    ($(if ($env:NDI_SDK_DIR) { Join-Path $env:NDI_SDK_DIR "Bin\x64\Processing.NDI.Lib.x64.dll" })),
+    ($(if ($env:NDI_RUNTIME_DIR_V6) { Join-Path $env:NDI_RUNTIME_DIR_V6 "Processing.NDI.Lib.x64.dll" })),
+    "C:\Program Files\NDI\NDI 6 SDK\Bin\x64\Processing.NDI.Lib.x64.dll",
+    "C:\Program Files\NDI\NDI 5 SDK\Bin\x64\Processing.NDI.Lib.x64.dll",
+    "C:\Program Files\NDI\NDI 6 Runtime\v6\Processing.NDI.Lib.x64.dll",
+    "C:\Program Files\NDI\NDI 5 Runtime\v5\Processing.NDI.Lib.x64.dll"
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path $_) }
+
+$resolvedNdi = $ndiCandidates | Select-Object -First 1
+if ($resolvedNdi) {
+    Copy-Item $resolvedNdi (Join-Path $stagingApp "Processing.NDI.Lib.x64.dll") -Force
+    Write-Host "==> Bundling official NDI runtime: $resolvedNdi"
+} else {
+    Write-Host "==> Official NDI SDK DLL not found in prereqs/NDI SDK; users can install NDI Runtime from https://ndi.video/tools/"
 }
 if (-not (Test-Path $vcRedist)) {
     Write-Host "==> Downloading Microsoft VC++ 2015-2022 x64 Redistributable..."

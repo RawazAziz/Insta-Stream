@@ -971,6 +971,28 @@ public partial class MainWindow : Window
         contactText.Inlines.Add(emailLink);
         creditsPanel.Children.Add(contactText);
 
+        var ndiLink = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("ndi.video"))
+        {
+            NavigateUri = new Uri("https://ndi.video"),
+            ToolTip = "Learn more about Vizrt NDI"
+        };
+        ndiLink.SetResourceReference(System.Windows.Documents.Hyperlink.ForegroundProperty, "StudioAccentHoverBrush");
+        ndiLink.RequestNavigate += (_, navArgs) =>
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(navArgs.Uri.AbsoluteUri) { UseShellExecute = true });
+            }
+            catch { }
+            navArgs.Handled = true;
+        };
+
+        var ndiNotice = new TextBlock { FontSize = 10, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
+        ndiNotice.SetResourceReference(ForegroundProperty, "StudioTextMutedBrush");
+        ndiNotice.Inlines.Add(new System.Windows.Documents.Run("NDI® is a registered trademark of Vizrt NDI AB — "));
+        ndiNotice.Inlines.Add(ndiLink);
+        creditsPanel.Children.Add(ndiNotice);
+
         var creditsCard = new Border
         {
             BorderThickness = new Thickness(1),
