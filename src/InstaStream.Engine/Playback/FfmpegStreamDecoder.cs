@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using InstaStream.Core.Domain;
 using InstaStream.Core.Interfaces;
 
 namespace InstaStream.Engine.Playback;
@@ -52,6 +53,8 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
     private readonly double _frameRate;
     private readonly int _frameBytes;
     private byte[] _frameScratch;
+    private int _bufferedFrameBytes;
+    private Task<int>? _pendingStartupRead;
     private TimeSpan _position = TimeSpan.Zero;
     private long _frameNumber;
     private long _audioFrameNumber;
@@ -254,6 +257,8 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
             _hasAudio = false;
             _isEndOfStream = false;
             _isOpen = true;
+            _bufferedFrameBytes = 0;
+            _pendingStartupRead = null;
         }
 
         if (listener != null)
@@ -261,20 +266,68 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
             _audioReaderTask = Task.Run(() => AcceptAndReadAudioLoopAsync(listener, cts.Token), cts.Token);
         }
 
-        await Task.Delay(120, cancellationToken).ConfigureAwait(false);
-        if (proc.HasExited)
+        // Wait up to 1.5s for initial video data or early ffmpeg exit instead of a blind 120ms delay.
+        Task<int> firstReadTask = proc.StandardOutput.BaseStream.ReadAsync(_frameScratch, 0, _frameBytes);
+        await Task.WhenAny(firstReadTask, Task.Delay(1500, cancellationToken)).ConfigureAwait(false);
+
+        if (cancellationToken.IsCancellationRequested)
         {
-            try { proc.WaitForExit(); } catch { }
-            string err;
-            lock (_stderrLog) err = _stderrLog.ToString().Trim();
             Close();
-            if (includeAudio && err.Contains("does not contain any stream", StringComparison.OrdinalIgnoreCase))
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        if (firstReadTask.IsCompleted)
+        {
+            int initialRead = 0;
+            try
             {
-                await LaunchFfmpegProcessAsync(filePath, includeAudio: false, cancellationToken).ConfigureAwait(false);
+                initialRead = await firstReadTask.ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                AppLog.Warn("FfmpegStreamDecoder", $"Initial stream read failed for '{filePath}'.", ex);
+            }
+
+            if (initialRead <= 0)
+            {
+                await HandleFailedStartupAsync(proc, filePath, includeAudio, cancellationToken).ConfigureAwait(false);
                 return;
             }
-            throw new MediaDecodeException($"Stream failed to open '{filePath}': {err}", filePath);
+
+            lock (_lock)
+            {
+                _bufferedFrameBytes = initialRead;
+                _pendingStartupRead = null;
+            }
         }
+        else if (proc.HasExited)
+        {
+            await HandleFailedStartupAsync(proc, filePath, includeAudio, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        else
+        {
+            // Keep the single in-flight read handle so ReadNextFrameAsync awaits it without racing on stdout.
+            lock (_lock)
+            {
+                _bufferedFrameBytes = 0;
+                _pendingStartupRead = firstReadTask;
+            }
+        }
+    }
+
+    private async Task HandleFailedStartupAsync(Process proc, string filePath, bool includeAudio, CancellationToken cancellationToken)
+    {
+        try { if (proc.WaitForExit(300)) proc.WaitForExit(); } catch { }
+        string err;
+        lock (_stderrLog) err = _stderrLog.ToString().Trim();
+        Close();
+        if (includeAudio && err.Contains("does not contain any stream", StringComparison.OrdinalIgnoreCase))
+        {
+            await LaunchFfmpegProcessAsync(filePath, includeAudio: false, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        throw new MediaDecodeException($"Stream failed to open '{filePath}': {err}", filePath);
     }
 
     private async Task AcceptAndReadAudioLoopAsync(TcpListener listener, CancellationToken ct)
@@ -311,32 +364,81 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
                 }
             }
         }
-        catch { }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            _ = ex;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("FfmpegStreamDecoder", $"Audio stream reader failed for '{_currentUrl}'.", ex);
+        }
     }
 
     public async Task<IFrame?> ReadNextFrameAsync(CancellationToken cancellationToken = default)
     {
         Stream? stream;
+        Task<int>? pendingRead;
+        int offset;
         lock (_lock)
         {
             if (!_isOpen || _isEndOfStream || _videoStream == null) return null;
             stream = _videoStream;
+            pendingRead = _pendingStartupRead;
+            _pendingStartupRead = null;
+            offset = _bufferedFrameBytes;
+            _bufferedFrameBytes = 0;
         }
 
-        int offset = 0;
         while (offset < _frameBytes && !cancellationToken.IsCancellationRequested)
         {
-            int read = await stream.ReadAsync(_frameScratch.AsMemory(offset, _frameBytes - offset), cancellationToken).ConfigureAwait(false);
+            int read;
+            if (pendingRead != null)
+            {
+                try
+                {
+                    read = await pendingRead.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    lock (_lock)
+                    {
+                        if (_isOpen && !pendingRead.IsCompleted) _pendingStartupRead = pendingRead;
+                    }
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("FfmpegStreamDecoder", $"Pending stream read failed for '{_currentUrl}'.", ex);
+                    read = 0;
+                }
+                pendingRead = null;
+            }
+            else
+            {
+                read = await stream.ReadAsync(_frameScratch.AsMemory(offset, _frameBytes - offset), cancellationToken).ConfigureAwait(false);
+            }
+
             if (read <= 0)
             {
                 bool shouldRetryVideoOnly = false;
-                if (_frameNumber == 0 && _attemptedAudioMapping && !string.IsNullOrEmpty(_currentUrl))
+                bool exitedNonZero = false;
+                string? stderrMsg = null;
+                var proc = _process;
+                if (_frameNumber == 0 && proc != null)
                 {
-                    try { _process?.WaitForExit(200); } catch { }
+                    try { if (proc.WaitForExit(300)) proc.WaitForExit(); } catch { }
                     lock (_stderrLog)
                     {
-                        shouldRetryVideoOnly = _stderrLog.ToString().Contains("does not contain any stream", StringComparison.OrdinalIgnoreCase);
+                        stderrMsg = _stderrLog.ToString().Trim();
+                        if (_attemptedAudioMapping && !string.IsNullOrEmpty(_currentUrl))
+                        {
+                            shouldRetryVideoOnly = stderrMsg.Contains("does not contain any stream", StringComparison.OrdinalIgnoreCase);
+                        }
                     }
+                    exitedNonZero = proc.HasExited && proc.ExitCode != 0;
                 }
 
                 if (shouldRetryVideoOnly && !cancellationToken.IsCancellationRequested)
@@ -348,6 +450,10 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
                 }
 
                 _isEndOfStream = true;
+                if (_frameNumber == 0 && exitedNonZero && !cancellationToken.IsCancellationRequested)
+                {
+                    throw new MediaDecodeException($"Stream failed for '{_currentUrl}': {stderrMsg}", _currentUrl ?? string.Empty);
+                }
                 return null;
             }
             offset += read;
@@ -400,6 +506,8 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
         {
             _isOpen = false;
             _videoStream = null;
+            _bufferedFrameBytes = 0;
+            _pendingStartupRead = null;
             cts = _streamCts;
             _streamCts = null;
             listener = _audioListener;

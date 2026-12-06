@@ -700,9 +700,13 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
                         DrawScaledFrameLocked(canvas, sourceFrame, aspectMode, clampedAlpha, canvasW, canvasH);
                     }
 
-                    canvas.Flush();
                     hasMedia = HasMediaOverlay;
                     hasVector = HasVectorSkiaOverlays;
+                    if (hasVector && !hasMedia)
+                    {
+                        DrawBroadcastOverlaysLocked(canvas, canvasW, canvasH);
+                    }
+                    canvas.Flush();
                 }
 
                 if (hasMedia)
@@ -710,16 +714,19 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
                     BlendMediaOverlayDirect(output.Data, output.Stride, canvasW, canvasH);
                 }
 
-                if (hasVector)
+                if (hasVector && hasMedia)
                 {
                     lock (_lock)
                     {
-                        var outInfo = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-                        using var overlaySurf = SKSurface.Create(outInfo, output.Data, output.Stride);
-                        if (overlaySurf != null)
+                        if (HasVectorSkiaOverlays)
                         {
-                            DrawBroadcastOverlaysLocked(overlaySurf.Canvas, canvasW, canvasH);
-                            overlaySurf.Canvas.Flush();
+                            var outInfo = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                            using var overlaySurf = SKSurface.Create(outInfo, output.Data, output.Stride);
+                            if (overlaySurf != null)
+                            {
+                                DrawBroadcastOverlaysLocked(overlaySurf.Canvas, canvasW, canvasH);
+                                overlaySurf.Canvas.Flush();
+                            }
                         }
                     }
                 }

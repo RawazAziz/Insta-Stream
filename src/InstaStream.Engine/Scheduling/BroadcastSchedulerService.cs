@@ -16,7 +16,7 @@ public sealed class BroadcastSchedulerService : IScheduler
 {
     private readonly List<ScheduleEntry> _entries = new();
     private readonly List<AdBreak> _adBreaks = new();
-    private readonly HashSet<string> _firedOccurrences = new();
+    private readonly Dictionary<string, DateTime> _firedOccurrences = new();
     private readonly object _lock = new();
     private readonly TimeZoneInfo _timeZone;
 
@@ -202,12 +202,20 @@ public sealed class BroadcastSchedulerService : IScheduler
 
         lock (_lock)
         {
+            var probeWindowStart = utcNow.AddSeconds(-2);
             if (_firedOccurrences.Count > 2048)
             {
-                _firedOccurrences.Clear();
+                // Keep recent entries around the probe window so pruning never re-fires an active trigger.
+                var cutoff = probeWindowStart.AddMinutes(-1);
+                foreach (var staleKey in _firedOccurrences
+                             .Where(kv => kv.Value < cutoff)
+                             .Select(kv => kv.Key)
+                             .ToList())
+                {
+                    _firedOccurrences.Remove(staleKey);
+                }
             }
 
-            var probeWindowStart = utcNow.AddSeconds(-2);
             foreach (var entry in _entries.OrderByDescending(e => e.Priority))
             {
                 if (!entry.IsActive) continue;
@@ -215,7 +223,7 @@ public sealed class BroadcastSchedulerService : IScheduler
                 if (occ.HasValue && occ.Value <= utcNow && occ.Value >= probeWindowStart)
                 {
                     string key = $"{entry.Id}:{occ.Value:yyyyMMddHHmmss}";
-                    if (_firedOccurrences.Add(key))
+                    if (_firedOccurrences.TryAdd(key, utcNow))
                     {
                         dueEntries.Add(entry);
                     }
@@ -263,7 +271,7 @@ public sealed class BroadcastSchedulerService : IScheduler
                 if (fireSlotUtc.HasValue)
                 {
                     string adKey = $"AD:{ad.Id}:{fireSlotUtc.Value:yyyyMMddHHmmss}";
-                    if (_firedOccurrences.Add(adKey))
+                    if (_firedOccurrences.TryAdd(adKey, utcNow))
                     {
                         triggeredAds.Add(ad);
                         if (ad.MaxDuration > TimeSpan.Zero)
@@ -314,7 +322,10 @@ public sealed class BroadcastSchedulerService : IScheduler
             {
                 break;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Scheduler", "Monitor loop evaluation error.", ex);
+            }
         }
     }
 

@@ -2,9 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using InstaStream.Core.Domain;
+using InstaStream.Core.Interfaces;
 using InstaStream.Data.Repositories;
+using InstaStream.Engine.Graphics;
+using InstaStream.Engine.Playback;
 using InstaStream.Engine.Scheduling;
 using InstaStream.Engine.Services;
 using Xunit;
@@ -169,5 +174,155 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
         {
             Assert.Equal($"frame_{i}", items[i].Name);
         }
+    }
+
+    [Fact]
+    public async Task BroadcastSchedulerService_DoesNotDoubleFire_AfterExceeding2048Occurrences()
+    {
+        using var scheduler = new BroadcastSchedulerService(TimeZoneInfo.Utc);
+        var ad = new AdBreak
+        {
+            Id = Guid.NewGuid(),
+            Name = "Every Minute Spot",
+            Interval = TimeSpan.FromMinutes(1),
+            MaxDuration = TimeSpan.FromSeconds(15),
+            IsEnabled = true
+        };
+        await scheduler.LoadAdBreaksAsync(new[] { ad });
+
+        int firedCount = 0;
+        scheduler.AdBreakTriggered += (_, _) => firedCount++;
+
+        var startUtc = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+        for (int minute = 0; minute < 2100; minute++)
+        {
+            var tickUtc = startUtc.AddMinutes(minute);
+            scheduler.EvaluateAtUtc(tickUtc);
+            // Re-evaluate 1 second later (inside the 2s lookback window) across the 2048 prune boundary.
+            if (minute >= 2045)
+            {
+                scheduler.EvaluateAtUtc(tickUtc.AddSeconds(1));
+            }
+        }
+
+        Assert.Equal(2100, firedCount);
+    }
+
+    [Fact]
+    public async Task FFmpegPlaybackEngine_ConcurrentTransitionsAndAutoFill_DoNotDeadlockOrError()
+    {
+        var factory = new StubVideoDecoderFactory();
+        using var engine = new FFmpegPlaybackEngine(decoderFactory: factory);
+        var errors = new List<string>();
+        engine.ErrorOccurred += (_, msg) => errors.Add(msg);
+
+        static Playlist BuildPlaylist(string name, string prefix, int count) => new()
+        {
+            Name = name,
+            AutoPlayNext = true,
+            Items = Enumerable.Range(1, count).Select(i => new PlaylistItem
+            {
+                Order = i - 1,
+                MediaItem = new MediaItem
+                {
+                    Id = Guid.NewGuid(),
+                    Name = $"{prefix}_{i}",
+                    FilePath = $"{prefix}_{i}.stub",
+                    MediaType = MediaType.Video,
+                    Duration = TimeSpan.FromMilliseconds(40),
+                    FrameRate = 25.0
+                }
+            }).ToList()
+        };
+
+        var mainPlaylist = BuildPlaylist("Main", "Clip", 2);
+        var fillerPlaylist = BuildPlaylist("Filler", "Filler", 1);
+
+        int autoFillRuns = 0;
+        engine.AutoFillHandler = async () =>
+        {
+            if (Interlocked.Increment(ref autoFillRuns) != 1) return false;
+            await engine.LoadPlaylistAsync(fillerPlaylist);
+            await engine.SeekToItemAsync(0);
+            return true;
+        };
+
+        Assert.True(await engine.LoadPlaylistAsync(mainPlaylist));
+        Assert.True(await engine.PlayAsync());
+
+        // Trigger overlapping transitions and auto-fill without deadlocking.
+        var transitions = Task.WhenAll(
+            engine.NextAsync(),
+            engine.NextAsync(),
+            Task.Delay(60).ContinueWith(_ => engine.StopAsync()).Unwrap());
+
+        var completed = await Task.WhenAny(transitions, Task.Delay(5000));
+        Assert.Same(transitions, completed);
+        await transitions;
+
+        Assert.Empty(errors);
+        Assert.Equal(PlaybackState.Stopped, engine.State);
+    }
+
+    [Fact]
+    public async Task SkiaCGOverlayEngine_ComposeFrame_DrawsVectorOverlayWhenScaledWithoutMediaOverlay()
+    {
+        using var cg = new SkiaCGOverlayEngine();
+        await cg.InitializeAsync(320, 180, 25.0);
+        cg.IsClockEnabled = true;
+
+        using var input = VideoFrame.AllocateBgra32(160, 90, TimeSpan.Zero, TimeSpan.FromMilliseconds(40), clearBuffer: true);
+        using var composed = cg.ComposeFrame(input, AspectRatioMode.Letterbox);
+
+        Assert.NotNull(composed);
+        Assert.Equal(320, composed!.Width);
+        Assert.Equal(180, composed.Height);
+
+        int[] pixels = new int[320 * 180];
+        Marshal.Copy(composed.Data, pixels, 0, pixels.Length);
+        bool hasDrawnPixel = pixels.Any(px => (px & 0x00FFFFFF) != 0);
+        Assert.True(hasDrawnPixel);
+    }
+
+    private sealed class StubVideoDecoderFactory : IMediaDecoderFactory
+    {
+        public IMediaDecoder CreateDecoder(string filePath) => new StubVideoDecoder();
+    }
+
+    private sealed class StubVideoDecoder : IMediaDecoder
+    {
+        private int _framesLeft;
+        public bool HasVideo => true;
+        public bool HasAudio => false;
+        public TimeSpan Duration => TimeSpan.FromMilliseconds(40);
+        public TimeSpan Position => TimeSpan.Zero;
+        public bool IsEndOfStream => _framesLeft <= 0;
+
+        public bool CanHandle(string filePath) => true;
+
+        public Task<MediaMetadata> ReadMetadataAsync(string filePath) =>
+            Task.FromResult(new MediaMetadata(Duration, 160, 90, 25.0, "Stub", null, 1024));
+
+        public Task<bool> OpenAsync(string filePath, CancellationToken cancellationToken = default)
+        {
+            _framesLeft = 2;
+            return Task.FromResult(true);
+        }
+
+        public Task<IFrame?> ReadNextFrameAsync(CancellationToken cancellationToken = default)
+        {
+            if (_framesLeft-- <= 0) return Task.FromResult<IFrame?>(null);
+            IFrame frame = VideoFrame.AllocateBgra32(160, 90, TimeSpan.Zero, TimeSpan.FromMilliseconds(20));
+            return Task.FromResult<IFrame?>(frame);
+        }
+
+        public Task<bool> SeekAsync(TimeSpan position, CancellationToken cancellationToken = default)
+        {
+            _framesLeft = 2;
+            return Task.FromResult(true);
+        }
+
+        public void Close() { }
+        public void Dispose() { }
     }
 }

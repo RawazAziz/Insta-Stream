@@ -48,6 +48,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
     private Task? _playbackTask;
     private readonly object _stateLock = new();
     private readonly object _preloadLock = new();
+    private readonly SemaphoreSlim _transitionGate = new(1, 1);
+    private readonly AsyncLocal<int> _transitionDepth = new();
+    private long _playbackGeneration;
+    private bool _disposed;
 
     private MediaItem? _currentItem;
     private PlaylistItem? _currentPlaylistItem;
@@ -249,7 +253,37 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
     public void SetCgEngine(SkiaCGOverlayEngine cgEngine) => _cgEngine = cgEngine;
     public void SetPlayLogger(IPlayLogger playLogger) => _playLogger = playLogger;
 
-    public async Task<bool> LoadPlaylistAsync(Playlist playlist)
+    private async Task<T> RunSerializedAsync<T>(Func<Task<T>> action)
+    {
+        if (_transitionDepth.Value > 0)
+        {
+            return await action().ConfigureAwait(false);
+        }
+
+        await _transitionGate.WaitAsync().ConfigureAwait(false);
+        _transitionDepth.Value++;
+        try
+        {
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            _transitionDepth.Value--;
+            _transitionGate.Release();
+        }
+    }
+
+    private Task RunSerializedAsync(Func<Task> action) =>
+        RunSerializedAsync(async () =>
+        {
+            await action().ConfigureAwait(false);
+            return true;
+        });
+
+    public Task<bool> LoadPlaylistAsync(Playlist playlist) =>
+        RunSerializedAsync(() => LoadPlaylistCoreAsync(playlist));
+
+    private async Task<bool> LoadPlaylistCoreAsync(Playlist playlist)
     {
         if (playlist == null || playlist.Items == null || !playlist.Items.Any())
         {
@@ -262,10 +296,13 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         _currentItemIndex = 0;
         var ordered = playlist.Items.OrderBy(i => i.Order).ToList();
         _currentPlaylistItem = ordered[0];
-        return await LoadItemAsync(_currentPlaylistItem.MediaItem);
+        return await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false);
     }
 
-    public async Task<bool> LoadItemAsync(MediaItem? item)
+    public Task<bool> LoadItemAsync(MediaItem? item) =>
+        RunSerializedAsync(() => LoadItemCoreAsync(item));
+
+    private async Task<bool> LoadItemCoreAsync(MediaItem? item)
     {
         if (item == null)
         {
@@ -364,6 +401,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         Task? runningTask;
         lock (_stateLock)
         {
+            _playbackGeneration++;
             _cts.Cancel();
             runningTask = _playbackTask;
             _playbackTask = null;
@@ -375,14 +413,16 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         }
     }
 
-    public async Task<bool> PlayAsync()
+    public Task<bool> PlayAsync() => RunSerializedAsync(PlayCoreAsync);
+
+    private async Task<bool> PlayCoreAsync()
     {
         if (_currentItem == null)
         {
             if (_currentPlaylist != null && _currentPlaylist.Items.Any())
             {
                 var first = _currentPlaylist.Items.OrderBy(i => i.Order).First().MediaItem;
-                if (!await LoadItemAsync(first).ConfigureAwait(false)) return false;
+                if (!await LoadItemCoreAsync(first).ConfigureAwait(false)) return false;
             }
             else
             {
@@ -393,6 +433,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         Task? previousTask = null;
         lock (_stateLock)
         {
+            if (_disposed) return false;
             if (State == PlaybackState.Playing && _playbackTask != null && !_playbackTask.IsCompleted)
             {
                 return true;
@@ -418,8 +459,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         }
 
         CancellationToken token;
+        long generation;
         lock (_stateLock)
         {
+            if (_disposed) return false;
             if (State == PlaybackState.Playing && _playbackTask != null && !_playbackTask.IsCompleted)
             {
                 return true;
@@ -430,12 +473,13 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             _cts.Dispose();
             _cts = new CancellationTokenSource();
             token = _cts.Token;
+            generation = ++_playbackGeneration;
             if (_clipPlaybackStartUtc == default || !_clipLogged)
             {
                 _clipPlaybackStartUtc = DateTime.UtcNow;
                 _clipLogged = false;
             }
-            _playbackTask = Task.Run(() => PlaybackLoop(token), token);
+            _playbackTask = Task.Run(() => PlaybackLoop(token, generation), token);
         }
 
         await ApplyClipCgTemplateIfSetAsync().ConfigureAwait(false);
@@ -443,12 +487,15 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         return true;
     }
 
-    public async Task PauseAsync()
+    public Task PauseAsync() => RunSerializedAsync(PauseCoreAsync);
+
+    private async Task PauseCoreAsync()
     {
         lock (_stateLock)
         {
             if (State != PlaybackState.Playing) return;
             State = PlaybackState.Paused;
+            _playbackGeneration++;
             _cts.Cancel();
         }
 
@@ -459,7 +506,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         ResetAudioMeters();
     }
 
-    public async Task StopAsync()
+    public Task StopAsync() => RunSerializedAsync(StopCoreAsync);
+
+    private async Task StopCoreAsync()
     {
         var endedItem = _currentItem;
         if (endedItem != null && !_clipLogged)
@@ -472,13 +521,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         lock (_stateLock)
         {
+            _playbackGeneration++;
             _cts.Cancel();
             loopTask = _playbackTask;
             _playbackTask = null;
-            State = PlaybackState.Stopped;
-            _position = TimeSpan.Zero;
-            _lastAudioPosition = TimeSpan.Zero;
-
             _position = TimeSpan.Zero;
             _lastAudioPosition = TimeSpan.Zero;
             _duration = TimeSpan.Zero;
@@ -528,7 +574,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         }
     }
 
-    public async Task NextAsync()
+    public Task NextAsync() => RunSerializedAsync(NextCoreAsync);
+
+    private async Task NextCoreAsync()
     {
         var previousItem = _currentItem;
         await StopLoopOnlyAsync().ConfigureAwait(false);
@@ -543,7 +591,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         if (_currentPlaylist == null || !_currentPlaylist.Items.Any())
         {
-            await StopAsync().ConfigureAwait(false);
+            await StopCoreAsync().ConfigureAwait(false);
             return;
         }
 
@@ -574,31 +622,36 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                             if (await AutoFillHandler().ConfigureAwait(false))
                                 return;
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            AppLog.Warn("PlaybackEngine", "AutoFill handler failed.", ex);
+                        }
                     }
                     PlaylistCompleted?.Invoke(this, EventArgs.Empty);
-                    await StopAsync().ConfigureAwait(false);
+                    await StopCoreAsync().ConfigureAwait(false);
                     return;
                 }
             }
 
             _currentItemIndex = nextIndex;
             _currentPlaylistItem = items[nextIndex];
-            if (await LoadItemAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
+            if (await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
             {
-                await PlayAsync().ConfigureAwait(false);
+                await PlayCoreAsync().ConfigureAwait(false);
                 return;
             }
         }
 
-        await StopAsync().ConfigureAwait(false);
+        await StopCoreAsync().ConfigureAwait(false);
     }
 
-    public async Task PreviousAsync()
+    public Task PreviousAsync() => RunSerializedAsync(PreviousCoreAsync);
+
+    private async Task PreviousCoreAsync()
     {
         if (_currentPlaylist == null || !_currentPlaylist.Items.Any()) return;
 
-        await StopLoopOnlyAsync();
+        await StopLoopOnlyAsync().ConfigureAwait(false);
 
         var items = _currentPlaylist.Items.OrderBy(i => i.Order).ToList();
         var prevIndex = _currentItemIndex - 1;
@@ -611,9 +664,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         _currentItemIndex = prevIndex;
         _currentPlaylistItem = items[prevIndex];
-        if (await LoadItemAsync(_currentPlaylistItem.MediaItem))
+        if (await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
         {
-            await PlayAsync();
+            await PlayCoreAsync().ConfigureAwait(false);
         }
     }
 
@@ -621,20 +674,23 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
     /// Broadcast Cue-and-Hold: loads the selected item at InPoint, renders its first frame to preview + NDI,
     /// and holds in Paused state ready for instant TAKE / PLAY.
     /// </summary>
-    public async Task<bool> CueItemAsync(int index)
+    public Task<bool> CueItemAsync(int index) =>
+        RunSerializedAsync(() => CueItemCoreAsync(index));
+
+    private async Task<bool> CueItemCoreAsync(int index)
     {
         if (_currentPlaylist == null) return false;
 
         var items = _currentPlaylist.Items.OrderBy(i => i.Order).ToList();
         if (index < 0 || index >= items.Count) return false;
 
-        await StopLoopOnlyAsync();
+        await StopLoopOnlyAsync().ConfigureAwait(false);
         if (_audioOutput != null) await _audioOutput.StopAsync().ConfigureAwait(false);
         ResetAudioMeters();
 
         _currentItemIndex = index;
         _currentPlaylistItem = items[index];
-        if (!await LoadItemAsync(_currentPlaylistItem.MediaItem))
+        if (!await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
         {
             return false;
         }
@@ -662,7 +718,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         return true;
     }
 
-    public async Task SeekAsync(TimeSpan position)
+    public Task SeekAsync(TimeSpan position) =>
+        RunSerializedAsync(() => SeekCoreAsync(position));
+
+    private async Task SeekCoreAsync(TimeSpan position)
     {
         if (_currentDecoder != null && _currentItem != null)
         {
@@ -694,7 +753,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         }
     }
 
-    public async Task SeekToItemAsync(int index)
+    public Task SeekToItemAsync(int index) =>
+        RunSerializedAsync(() => SeekToItemCoreAsync(index));
+
+    private async Task SeekToItemCoreAsync(int index)
     {
         if (_currentPlaylist == null) return;
 
@@ -709,9 +771,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             CaptureDissolveSnapshotFromLast();
             _currentItemIndex = index;
             _currentPlaylistItem = items[index];
-            if (await LoadItemAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
+            if (await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
             {
-                await PlayAsync().ConfigureAwait(false);
+                await PlayCoreAsync().ConfigureAwait(false);
             }
         }
     }
@@ -746,8 +808,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         return Task.FromResult<MediaItem?>(items[prevIndex].MediaItem);
     }
 
-    private async Task PlaybackLoop(CancellationToken token)
+    private async Task PlaybackLoop(CancellationToken token, long generation)
     {
+        _transitionDepth.Value = 0;
         var stopwatch = Stopwatch.StartNew();
         var nextTargetElapsed = TimeSpan.Zero;
         double clipFps = _currentItem?.FrameRate > 0 ? _currentItem.FrameRate : 25.0;
@@ -779,7 +842,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 {
                     if (LoopClip)
                     {
-                        await SeekAsync(item.InPoint).ConfigureAwait(false);
+                        await SeekCoreAsync(item.InPoint).ConfigureAwait(false);
                         nextTargetElapsed = stopwatch.Elapsed;
                         continue;
                     }
@@ -917,23 +980,62 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         if (!token.IsCancellationRequested && State == PlaybackState.Playing)
         {
-            if (errorMsg != null && _currentItem != null && !_clipLogged)
-            {
-                await LogClipCompletionAsync(_currentItem, PlaybackState.Error, errorMsg).ConfigureAwait(false);
-            }
-            else if (reachedOutOrEos && _currentItem != null && !_clipLogged)
-            {
-                await LogClipCompletionAsync(_currentItem, PlaybackState.Stopped).ConfigureAwait(false);
-            }
+            var finishedItem = _currentItem;
+            bool advanceNext = AutoPlayNext || (_currentPlaylist?.AutoPlayNext == true);
+            _ = Task.Run(() => CompleteNaturalPlaybackAsync(
+                token, generation, finishedItem, reachedOutOrEos, errorMsg, advanceNext));
+        }
+    }
 
-            if (AutoPlayNext || (_currentPlaylist?.AutoPlayNext == true))
+    private async Task CompleteNaturalPlaybackAsync(
+        CancellationToken loopToken,
+        long loopGeneration,
+        MediaItem? finishedItem,
+        bool reachedOutOrEos,
+        string? errorMsg,
+        bool advanceNext)
+    {
+        try
+        {
+            await RunSerializedAsync(async () =>
             {
-                _ = Task.Run(async () => await NextAsync());
-            }
-            else
-            {
-                _ = Task.Run(async () => await StopAsync());
-            }
+                lock (_stateLock)
+                {
+                    if (_disposed || loopToken.IsCancellationRequested ||
+                        _playbackGeneration != loopGeneration || State != PlaybackState.Playing)
+                    {
+                        return;
+                    }
+                }
+
+                if (finishedItem != null && ReferenceEquals(finishedItem, _currentItem) && !_clipLogged)
+                {
+                    if (errorMsg != null)
+                    {
+                        await LogClipCompletionAsync(finishedItem, PlaybackState.Error, errorMsg).ConfigureAwait(false);
+                    }
+                    else if (reachedOutOrEos)
+                    {
+                        await LogClipCompletionAsync(finishedItem, PlaybackState.Stopped).ConfigureAwait(false);
+                    }
+                }
+
+                if (advanceNext)
+                {
+                    await NextCoreAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    await StopCoreAsync().ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("PlaybackEngine", "Clip-end transition failed.", ex);
         }
     }
 
@@ -1339,7 +1441,13 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
     public void Dispose()
     {
-        _cts.Cancel();
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _playbackGeneration++;
+            _cts.Cancel();
+        }
         try
         {
             StopAsync().GetAwaiter().GetResult();
@@ -1354,5 +1462,6 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         }
         DisposeSnapshots();
         _cts.Dispose();
+        _transitionGate.Dispose();
     }
 }
