@@ -18,6 +18,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IOutputDevice, SimulatedOutputDevice>();
         services.AddSingleton<IAudioOutput, NAudioOutput>();
         services.AddSingleton<INdiOutputService, NdiOutputService>();
+        services.AddSingleton<IDeckLinkOutputService, DeckLinkOutputService>();
         services.AddSingleton<SkiaCGOverlayEngine>();
         services.AddSingleton<ICGEngine>(sp => sp.GetRequiredService<SkiaCGOverlayEngine>());
         services.AddSingleton<IPlayLogger, PlayLoggerService>();

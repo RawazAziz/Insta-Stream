@@ -90,6 +90,13 @@ public partial class App : Application
             ndiOutput.Initialize(ndiName);
             ndiOutput.SendBlackFrame(startSpec.Width, startSpec.Height, startSpec.FrameRate, startSpec.IsInterlaced);
 
+            var deckLinkOutput = _host.Services.GetRequiredService<IDeckLinkOutputService>();
+            if (deckLinkOutput.Initialize(channelSettings.VideoMode, _preferences.DeckLinkDeviceIndex) &&
+                _preferences.DeckLinkOutputEnabled)
+            {
+                deckLinkOutput.SetEnabled(true);
+            }
+
             var mainWindow = _host.Services.GetRequiredService<MainWindow>();
             var vm = _host.Services.GetRequiredService<MainWindowViewModel>();
             await vm.InitializeFromPersistenceAsync();
@@ -100,6 +107,13 @@ public partial class App : Application
                 _preferences.FollowOnAirRow = follow;
                 _ = SavePreferencesSafeAsync();
             };
+            vm.DeckLinkPreferencesChanged = (enabled, deviceIdx) =>
+            {
+                _preferences.DeckLinkOutputEnabled = enabled;
+                _preferences.DeckLinkDeviceIndex = deviceIdx;
+                _ = SavePreferencesSafeAsync();
+            };
+            vm.RefreshOutputStatuses();
             mainWindow.ApplySavedColumnLayout(_preferences);
             mainWindow.ColumnLayoutChanged = (widths, indices) =>
             {
@@ -254,7 +268,12 @@ public partial class App : Application
         var hotkeyService = _host.Services.GetRequiredService<HotkeyService>();
         var currentAspect = (playbackEngine as FFmpegPlaybackEngine)?.DefaultAspectRatioMode ?? AspectRatioMode.Letterbox;
 
-        var dialog = new SettingsWindow(channelSettings, outputSettings, currentAspect, _webRemoteEnabled, _webRemotePort, _webRemoteApiKey, hotkeyService, operatorLock, _preferences.PlaylistFontSize)
+        var deckLinkOutput = _host.Services.GetService<IDeckLinkOutputService>();
+        string deckLinkStatus = deckLinkOutput != null && deckLinkOutput.IsAvailable
+            ? $"Detected — {deckLinkOutput.ActiveDeviceName}"
+            : "Not detected (install Blackmagic Desktop Video driver)";
+
+        var dialog = new SettingsWindow(channelSettings, outputSettings, currentAspect, _webRemoteEnabled, _webRemotePort, _webRemoteApiKey, hotkeyService, operatorLock, _preferences.PlaylistFontSize, deckLinkStatus)
         {
             Owner = owner
         };
@@ -451,6 +470,7 @@ public partial class App : Application
             try
             {
                 _host.Services.GetService<InstaStream.Engine.Services.CrashRecoveryService>()?.MarkCleanShutdown();
+                _host.Services.GetService<IDeckLinkOutputService>()?.Shutdown();
                 _host.Services.GetService<MainWindowViewModel>()?.Cleanup();
             }
             catch { }

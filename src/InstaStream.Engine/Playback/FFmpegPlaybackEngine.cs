@@ -41,6 +41,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
     private IOutputDevice? _outputDevice;
     private IAudioOutput? _audioOutput;
     private INdiOutputService? _ndiOutput;
+    private IDeckLinkOutputService? _deckLinkOutput;
     private SkiaCGOverlayEngine? _cgEngine;
     private IPlayLogger? _playLogger;
 
@@ -147,7 +148,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         IMediaDecoderFactory? decoderFactory = null,
         INdiOutputService? ndiOutput = null,
         SkiaCGOverlayEngine? cgEngine = null,
-        IPlayLogger? playLogger = null)
+        IPlayLogger? playLogger = null,
+        IDeckLinkOutputService? deckLinkOutput = null)
     {
         _outputDevice = outputDevice;
         _audioOutput = audioOutput;
@@ -155,6 +157,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         _ndiOutput = ndiOutput;
         _cgEngine = cgEngine;
         _playLogger = playLogger;
+        _deckLinkOutput = deckLinkOutput;
 
         if (_audioOutput != null)
         {
@@ -181,6 +184,11 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
     public void SetNdiOutput(INdiOutputService ndiOutput)
     {
         _ndiOutput = ndiOutput;
+    }
+
+    public void SetDeckLinkOutput(IDeckLinkOutputService deckLinkOutput)
+    {
+        _deckLinkOutput = deckLinkOutput;
     }
 
     /// <summary>
@@ -567,6 +575,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             _cgEngine?.CanvasHeight ?? 1080,
             _cgEngine?.CanvasFrameRate ?? 25.0,
             _cgEngine?.IsInterlaced ?? false);
+        _deckLinkOutput?.SendBlackFrame();
 
         if (endedItem != null)
         {
@@ -1171,6 +1180,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             }
 
             _ndiOutput?.SendVideoFrame(finalFrame, clipFps, _cgEngine?.IsInterlaced ?? false);
+            _deckLinkOutput?.SendVideoFrame(finalFrame, clipFps, _cgEngine?.IsInterlaced ?? false);
         }
         finally
         {
@@ -1374,6 +1384,12 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             ndiOut.EnableSoftLimiter = EnableSoftLimiter;
         }
         _ndiOutput?.SendAudioFrame(audioFrame, gain);
+
+        if (_deckLinkOutput is DeckLinkOutputService dlOut)
+        {
+            dlOut.EnableSoftLimiter = EnableSoftLimiter;
+        }
+        _deckLinkOutput?.SendAudioFrame(audioFrame, gain);
     }
 
     private void EmitAudioLevels(double leftPeak, double rightPeak)

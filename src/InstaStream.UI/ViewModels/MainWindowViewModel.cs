@@ -34,6 +34,7 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly SimulatedOutputDevice? _outputDevice;
     private readonly IMediaDecoderFactory _decoderFactory;
     private readonly INdiOutputService? _ndiOutput;
+    private readonly IDeckLinkOutputService? _deckLinkOutput;
     private readonly IAudioOutput? _audioOutput;
     private readonly SkiaCGOverlayEngine? _cgEngine;
     private readonly BroadcastSchedulerService? _scheduler;
@@ -67,6 +68,7 @@ public partial class MainWindowViewModel : ObservableObject
     private EventHandler<string>? _onWatchError;
     private EventHandler<WriteableBitmap?>? _onPreviewBitmapChanged;
     private EventHandler<string>? _onNdiStatusChanged;
+    private EventHandler<string>? _onDeckLinkStatusChanged;
     private EventHandler<PlayLogEntry>? _onPlayLogRecorded;
     private EventHandler<ScheduleEntry>? _onScheduleTriggered;
     private EventHandler<string>? _onConflictDetected;
@@ -140,10 +142,16 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty] private double _rightAudioLevel = 0.0;
     [ObservableProperty] private string _audioPeakDbDisplay = "-∞ dB";
 
-    // NDI, PVW & PGM Preview
+    // NDI, DeckLink, PVW & PGM Preview
     [ObservableProperty] private bool _isNdiAvailable = false;
     [ObservableProperty] private bool _isNdiEnabled = false;
     [ObservableProperty] private string _ndiStatusLabel = "NDI: Initializing...";
+    [ObservableProperty] private bool _isDeckLinkAvailable = false;
+    [ObservableProperty] private bool _isDeckLinkEnabled = false;
+    [ObservableProperty] private string _deckLinkStatusLabel = "DeckLink: Not Detected";
+    [ObservableProperty] private string _deckLinkMenuHeader = "DeckLink SDI Output (Not Detected)";
+    [ObservableProperty] private int _selectedDeckLinkDeviceIndex = 0;
+    public ObservableCollection<string> DetectedDeckLinkDevices { get; } = new();
     [ObservableProperty] private string _outputModeLabel = "OUTPUT: SIMULATED (1080p)";
     [ObservableProperty] private string _statusText = "Ready - Standby";
     [ObservableProperty] private WriteableBitmap? _previewBitmap;
@@ -175,6 +183,10 @@ public partial class MainWindowViewModel : ObservableObject
 
     [ObservableProperty] private ObservableCollection<PlaylistItemViewModel> _playlistItems = new();
     [ObservableProperty] private PlaylistItemViewModel? _selectedItem;
+    [ObservableProperty] private bool _isPlaylistSearchVisible = false;
+    [ObservableProperty] private string _playlistSearchQuery = string.Empty;
+    [ObservableProperty] private string _playlistSearchMatchStatus = string.Empty;
+    [ObservableProperty] private bool _playlistSearchHasNoMatch = false;
     [ObservableProperty] private int _selectedItemsCount = 0;
     [ObservableProperty] private string _selectedCountBadge = string.Empty;
     [ObservableProperty] private string _selectedSummaryTooltip = string.Empty;
@@ -266,7 +278,9 @@ public partial class MainWindowViewModel : ObservableObject
 
     // Web Remote, Fullscreen, PIN, Live Input & Settings Callbacks
     public Action<bool>? FollowOnAirPreferenceChanged { get; set; }
+    public Action<bool, int>? DeckLinkPreferencesChanged { get; set; }
     public event EventHandler<PlaylistItemViewModel>? FollowOnAirRequested;
+    public event EventHandler<PlaylistItemViewModel>? PlaylistSearchMatched;
     public Func<Task>? OpenSettingsRequested { get; set; }
     public Func<Task>? NdiRuntimeMissingPromptRequested { get; set; }
     public Func<DeckLinkVideoMode, Task>? OutputVideoModeChangedRequested { get; set; }
@@ -324,6 +338,8 @@ public partial class MainWindowViewModel : ObservableObject
     public ICommand MoveUpCommand { get; }
     public ICommand MoveDownCommand { get; }
     public ICommand ClearPlaylistCommand { get; }
+    public ICommand FindNextPlaylistMatchCommand { get; }
+    public ICommand FindPreviousPlaylistMatchCommand { get; }
     public ICommand SavePlaylistCommand { get; }
     public ICommand CreatePlaylistCommand { get; }
     public ICommand DeletePlaylistCommand { get; }
@@ -337,6 +353,7 @@ public partial class MainWindowViewModel : ObservableObject
     public ICommand ClearTrimCommand { get; }
     public ICommand ToggleMuteCommand { get; }
     public ICommand ToggleNdiCommand { get; }
+    public ICommand ToggleDeckLinkCommand { get; }
     public ICommand BrowseLogoCommand { get; }
     public ICommand ClearCgCommand { get; }
     public ICommand SaveCgPresetCommand { get; }
@@ -374,12 +391,14 @@ public partial class MainWindowViewModel : ObservableObject
         MediaScannerService? scanner = null,
         WatchFolderService? watchFolder = null,
         CrashRecoveryService? crashRecovery = null,
-        TickerDataFeedService? tickerFeed = null)
+        TickerDataFeedService? tickerFeed = null,
+        IDeckLinkOutputService? deckLinkOutput = null)
     {
         _playbackEngine = playbackEngine;
         _outputDevice = outputDevice as SimulatedOutputDevice;
         _decoderFactory = decoderFactory ?? new MediaDecoderFactory();
         _ndiOutput = ndiOutput;
+        _deckLinkOutput = deckLinkOutput;
         _audioOutput = audioOutput;
         _cgEngine = cgEngine;
         _scheduler = scheduler;
@@ -426,6 +445,8 @@ public partial class MainWindowViewModel : ObservableObject
         MoveUpCommand = new RelayCommand(MoveUp);
         MoveDownCommand = new RelayCommand(MoveDown);
         ClearPlaylistCommand = new AsyncRelayCommand(ClearPlaylistAsync);
+        FindNextPlaylistMatchCommand = new RelayCommand(() => FindNextPlaylistMatch());
+        FindPreviousPlaylistMatchCommand = new RelayCommand(() => FindPreviousPlaylistMatch());
         SavePlaylistCommand = new AsyncRelayCommand(SaveCurrentPlaylistAsync);
         CreatePlaylistCommand = new AsyncRelayCommand(CreatePlaylistAsync);
         DeletePlaylistCommand = new AsyncRelayCommand(DeleteCurrentPlaylistAsync);
@@ -439,6 +460,7 @@ public partial class MainWindowViewModel : ObservableObject
         ClearTrimCommand = new RelayCommand(ClearSelectedTrim);
         ToggleMuteCommand = new RelayCommand(() => IsMuted = !IsMuted);
         ToggleNdiCommand = new RelayCommand(ToggleNdi);
+        ToggleDeckLinkCommand = new RelayCommand(ToggleDeckLink);
         BrowseLogoCommand = new RelayCommand(BrowseLogoImage);
         ClearCgCommand = new RelayCommand(ClearAllGraphics);
         SaveCgPresetCommand = new AsyncRelayCommand(SaveCgPresetAsync);
@@ -673,6 +695,12 @@ public partial class MainWindowViewModel : ObservableObject
         {
             _onNdiStatusChanged = (_, _) => RunOnUi(RefreshOutputStatuses);
             _ndiOutput.StatusChanged += _onNdiStatusChanged;
+        }
+
+        if (_deckLinkOutput != null)
+        {
+            _onDeckLinkStatusChanged = (_, _) => RunOnUi(RefreshOutputStatuses);
+            _deckLinkOutput.StatusChanged += _onDeckLinkStatusChanged;
         }
 
         if (_playLogger is PlayLoggerService pls)
@@ -988,6 +1016,8 @@ public partial class MainWindowViewModel : ObservableObject
             _ndiOutput.SendBlackFrame(spec.Width, spec.Height, spec.FrameRate, spec.IsInterlaced);
         }
 
+        _deckLinkOutput?.SetVideoMode(mode);
+
         RefreshOutputStatuses();
         StatusText = $"Output Canvas: {spec.DisplayName}";
     }
@@ -1167,15 +1197,46 @@ public partial class MainWindowViewModel : ObservableObject
             NdiStatusLabel = "NDI: Inactive";
         }
 
-        var spec = VideoModeCatalog.Resolve(SelectedOutputVideoMode);
-        OutputVideoFormatHud = spec.ShortCode;
-        if (_cgEngine != null)
+        if (_deckLinkOutput != null)
         {
-            OutputModeLabel = $"OUTPUT: {(_ndiOutput?.IsEnabled == true ? "NDI+" : "")}PREVIEW ({spec.ShortCode})";
+            IsDeckLinkAvailable = _deckLinkOutput.IsAvailable;
+            IsDeckLinkEnabled = _deckLinkOutput.IsEnabled;
+            SelectedDeckLinkDeviceIndex = _deckLinkOutput.SelectedDeviceIndex;
+            DeckLinkStatusLabel = _deckLinkOutput.IsEnabled
+                ? $"DeckLink ON: {_deckLinkOutput.ActiveDeviceName}"
+                : (_deckLinkOutput.IsAvailable ? $"DeckLink Ready: {_deckLinkOutput.ActiveDeviceName}" : "DeckLink: Not Detected");
+            DeckLinkMenuHeader = _deckLinkOutput.IsAvailable
+                ? $"Send via DeckLink ({_deckLinkOutput.ActiveDeviceName})"
+                : "Send via DeckLink (Not Detected)";
+
+            var devices = _deckLinkOutput.DetectedDevices;
+            if (!DetectedDeckLinkDevices.SequenceEqual(devices))
+            {
+                DetectedDeckLinkDevices.Clear();
+                foreach (var d in devices) DetectedDeckLinkDevices.Add(d);
+            }
         }
         else
         {
-            OutputModeLabel = $"OUTPUT: {(_ndiOutput?.IsEnabled == true ? "NDI+" : "")}SIMULATED ({spec.ShortCode})";
+            IsDeckLinkAvailable = false;
+            IsDeckLinkEnabled = false;
+            DeckLinkStatusLabel = "DeckLink: Not Detected";
+            DeckLinkMenuHeader = "Send via DeckLink (Not Detected)";
+        }
+
+        var spec = VideoModeCatalog.Resolve(SelectedOutputVideoMode);
+        OutputVideoFormatHud = spec.ShortCode;
+        var activeOutputs = string.Empty;
+        if (_ndiOutput?.IsEnabled == true) activeOutputs += "NDI+";
+        if (_deckLinkOutput?.IsEnabled == true) activeOutputs += "SDI+";
+
+        if (_cgEngine != null)
+        {
+            OutputModeLabel = $"OUTPUT: {activeOutputs}PREVIEW ({spec.ShortCode})";
+        }
+        else
+        {
+            OutputModeLabel = $"OUTPUT: {activeOutputs}SIMULATED ({spec.ShortCode})";
         }
     }
 
@@ -1195,6 +1256,33 @@ public partial class MainWindowViewModel : ObservableObject
         _ndiOutput.SetEnabled(!_ndiOutput.IsEnabled);
         RefreshOutputStatuses();
         StatusText = _ndiOutput.StatusMessage;
+    }
+
+    public void ToggleDeckLink()
+    {
+        if (_deckLinkOutput == null) return;
+        if (!_deckLinkOutput.IsAvailable && !_deckLinkOutput.Initialize(SelectedOutputVideoMode, SelectedDeckLinkDeviceIndex))
+        {
+            RefreshOutputStatuses();
+            StatusText = _deckLinkOutput.StatusMessage;
+            return;
+        }
+        _deckLinkOutput.SetEnabled(!_deckLinkOutput.IsEnabled);
+        DeckLinkPreferencesChanged?.Invoke(_deckLinkOutput.IsEnabled, _deckLinkOutput.SelectedDeviceIndex);
+        RefreshOutputStatuses();
+        StatusText = _deckLinkOutput.StatusMessage;
+    }
+
+    public void SelectDeckLinkDevice(int index)
+    {
+        if (_deckLinkOutput == null) return;
+        if (_deckLinkOutput.SelectDevice(index))
+        {
+            SelectedDeckLinkDeviceIndex = index;
+            DeckLinkPreferencesChanged?.Invoke(_deckLinkOutput.IsEnabled, index);
+        }
+        RefreshOutputStatuses();
+        StatusText = _deckLinkOutput.StatusMessage;
     }
 
     public async Task SeekToSecondsAsync(double seconds)
@@ -3861,6 +3949,110 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    partial void OnPlaylistSearchQueryChanged(string value) => NavigatePlaylistSearch(direction: 0);
+
+    public void OpenPlaylistSearch()
+    {
+        IsPlaylistSearchVisible = true;
+        if (!string.IsNullOrWhiteSpace(PlaylistSearchQuery))
+        {
+            NavigatePlaylistSearch(direction: 0);
+        }
+        else
+        {
+            PlaylistSearchMatchStatus = string.Empty;
+            PlaylistSearchHasNoMatch = false;
+        }
+    }
+
+    public void ClosePlaylistSearch()
+    {
+        IsPlaylistSearchVisible = false;
+        PlaylistSearchQuery = string.Empty;
+        PlaylistSearchMatchStatus = string.Empty;
+        PlaylistSearchHasNoMatch = false;
+    }
+
+    public PlaylistItemViewModel? FindNextPlaylistMatch() => NavigatePlaylistSearch(direction: 1);
+
+    public PlaylistItemViewModel? FindPreviousPlaylistMatch() => NavigatePlaylistSearch(direction: -1);
+
+    public static bool MatchesPlaylistSearchQuery(PlaylistItemViewModel item, string? query)
+    {
+        var q = query?.Trim();
+        if (string.IsNullOrEmpty(q) || item == null) return false;
+
+        if (q.StartsWith('#') && int.TryParse(q.AsSpan(1), out int exactRow))
+        {
+            return item.DisplayNumber == exactRow;
+        }
+
+        return (item.MediaItem?.Name?.Contains(q, StringComparison.OrdinalIgnoreCase) == true) ||
+               (!string.IsNullOrEmpty(item.FilePathDisplay) && item.FilePathDisplay.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+               item.DisplayNumber.ToString().Equals(q, StringComparison.Ordinal);
+    }
+
+    private PlaylistItemViewModel? NavigatePlaylistSearch(int direction)
+    {
+        var q = PlaylistSearchQuery?.Trim();
+        if (string.IsNullOrEmpty(q))
+        {
+            PlaylistSearchMatchStatus = string.Empty;
+            PlaylistSearchHasNoMatch = false;
+            return null;
+        }
+
+        var matches = new List<int>();
+        for (int i = 0; i < PlaylistItems.Count; i++)
+        {
+            if (MatchesPlaylistSearchQuery(PlaylistItems[i], q))
+            {
+                matches.Add(i);
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            PlaylistSearchMatchStatus = "0 / 0";
+            PlaylistSearchHasNoMatch = true;
+            return null;
+        }
+
+        int currentIdx = SelectedItem != null ? PlaylistItems.IndexOf(SelectedItem) : -1;
+        int matchPosition = 0;
+        if (direction > 0)
+        {
+            int next = matches.FindIndex(idx => idx > currentIdx);
+            matchPosition = next >= 0 ? next : 0;
+        }
+        else if (direction < 0)
+        {
+            int prev = matches.FindLastIndex(idx => idx < currentIdx);
+            matchPosition = prev >= 0 ? prev : matches.Count - 1;
+        }
+        else
+        {
+            int exact = currentIdx >= 0 ? matches.IndexOf(currentIdx) : -1;
+            if (exact >= 0)
+            {
+                matchPosition = exact;
+            }
+            else
+            {
+                int atOrAfter = currentIdx >= 0 ? matches.FindIndex(idx => idx >= currentIdx) : 0;
+                matchPosition = atOrAfter >= 0 ? atOrAfter : 0;
+            }
+        }
+
+        var matchItem = PlaylistItems[matches[matchPosition]];
+        SelectedItem = matchItem;
+        SetSelectedItems(new[] { matchItem });
+        PlaylistSearchHasNoMatch = false;
+        PlaylistSearchMatchStatus = $"{matchPosition + 1} / {matches.Count}";
+        PlaylistSearchMatched?.Invoke(this, matchItem);
+        return matchItem;
+    }
+
     public async Task AddSelectedLibraryItemToQueueAsync()
     {
         if (SelectedLibraryItem == null) return;
@@ -4137,6 +4329,9 @@ public partial class MainWindowViewModel : ObservableObject
 
         if (_ndiOutput != null && _onNdiStatusChanged != null)
             _ndiOutput.StatusChanged -= _onNdiStatusChanged;
+
+        if (_deckLinkOutput != null && _onDeckLinkStatusChanged != null)
+            _deckLinkOutput.StatusChanged -= _onDeckLinkStatusChanged;
 
         if (_playLogger is PlayLoggerService pls && _onPlayLogRecorded != null)
             pls.LogRecorded -= _onPlayLogRecorded;

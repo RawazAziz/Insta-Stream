@@ -77,12 +77,30 @@ public partial class MainWindow : Window
         if (_wiredVm != null)
         {
             _wiredVm.FollowOnAirRequested -= OnFollowOnAirRequested;
+            _wiredVm.PlaylistSearchMatched -= OnPlaylistSearchMatched;
         }
         _wiredVm = vm;
         if (_wiredVm != null)
         {
             _wiredVm.FollowOnAirRequested += OnFollowOnAirRequested;
+            _wiredVm.PlaylistSearchMatched += OnPlaylistSearchMatched;
         }
+    }
+
+    private void OnPlaylistSearchMatched(object? sender, PlaylistItemViewModel itemVm)
+    {
+        void SelectAndScroll()
+        {
+            if (RundownGrid != null && RundownGrid.Items.Contains(itemVm))
+            {
+                RestoreGridSelection(new[] { itemVm });
+            }
+        }
+
+        if (Dispatcher.CheckAccess())
+            SelectAndScroll();
+        else
+            Dispatcher.BeginInvoke((Action)SelectAndScroll);
     }
 
     private void OnFollowOnAirRequested(object? sender, PlaylistItemViewModel itemVm)
@@ -353,6 +371,13 @@ public partial class MainWindow : Window
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.F && DataContext is MainWindowViewModel findVm)
+        {
+            OpenAndFocusPlaylistSearch(findVm);
+            e.Handled = true;
+            return;
+        }
+
         bool notEditingText =
             e.OriginalSource is not TextBoxBase &&
             e.OriginalSource is not PasswordBox &&
@@ -362,6 +387,23 @@ public partial class MainWindow : Window
 
         if (notEditingText && DataContext is MainWindowViewModel vm)
         {
+            if (vm.IsPlaylistSearchVisible && e.Key == Key.Escape)
+            {
+                ClosePlaylistSearchAndFocusGrid(vm);
+                e.Handled = true;
+                return;
+            }
+
+            if (vm.IsPlaylistSearchVisible && e.Key == Key.F3)
+            {
+                if (Keyboard.Modifiers == ModifierKeys.Shift)
+                    vm.FindPreviousPlaylistMatch();
+                else if (Keyboard.Modifiers == ModifierKeys.None)
+                    vm.FindNextPlaylistMatch();
+                e.Handled = true;
+                return;
+            }
+
             if (Keyboard.Modifiers == ModifierKeys.Control)
             {
                 switch (e.Key)
@@ -429,6 +471,59 @@ public partial class MainWindow : Window
         if (vm.SelectedItems.Count > 0)
         {
             RestoreGridSelection(vm.SelectedItems);
+        }
+    }
+
+    private void OpenAndFocusPlaylistSearch(MainWindowViewModel vm)
+    {
+        vm.OpenPlaylistSearch();
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () =>
+        {
+            PlaylistSearchBox?.Focus();
+            PlaylistSearchBox?.SelectAll();
+        });
+    }
+
+    private void ClosePlaylistSearchAndFocusGrid(MainWindowViewModel vm)
+    {
+        vm.ClosePlaylistSearch();
+        RundownGrid?.Focus();
+    }
+
+    private void FindInPlaylistMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            OpenAndFocusPlaylistSearch(vm);
+        }
+    }
+
+    private void ClosePlaylistSearchButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            ClosePlaylistSearchAndFocusGrid(vm);
+        }
+    }
+
+    private void PlaylistSearchBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (DataContext is not MainWindowViewModel vm) return;
+
+        if (e.Key == Key.Escape)
+        {
+            ClosePlaylistSearchAndFocusGrid(vm);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.Enter || e.Key == Key.F3)
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+                vm.FindPreviousPlaylistMatch();
+            else
+                vm.FindNextPlaylistMatch();
+            e.Handled = true;
         }
     }
 
@@ -793,6 +888,32 @@ public partial class MainWindow : Window
         Close();
     }
 
+    private void DeckLinkPortMenuItem_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem parent || DataContext is not MainWindowViewModel vm) return;
+        parent.Items.Clear();
+
+        var devices = vm.DetectedDeckLinkDevices;
+        if (devices.Count == 0)
+        {
+            parent.Items.Add(new MenuItem { Header = "(No DeckLink card detected)", IsEnabled = false });
+            return;
+        }
+
+        for (int i = 0; i < devices.Count; i++)
+        {
+            int idx = i;
+            var item = new MenuItem
+            {
+                Header = devices[i],
+                IsCheckable = true,
+                IsChecked = vm.SelectedDeckLinkDeviceIndex == idx
+            };
+            item.Click += (_, _) => vm.SelectDeckLinkDevice(idx);
+            parent.Items.Add(item);
+        }
+    }
+
     private void HelpOpenLogsMenuItem_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -837,6 +958,7 @@ public partial class MainWindow : Window
             sb.AppendLine();
         }
 
+        sb.AppendLine("  Ctrl+F           : Find / Search in Playlist");
         sb.AppendLine("  Ctrl+O           : Add Video / Media");
         sb.AppendLine("  Ctrl+S           : Save Active Playlist");
         sb.AppendLine("  Ctrl+C / Ctrl+X  : Copy / Cut Selected Clip(s)");

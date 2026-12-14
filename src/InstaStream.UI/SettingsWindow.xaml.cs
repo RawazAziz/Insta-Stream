@@ -52,9 +52,14 @@ public partial class SettingsWindow : Window
         string apiKey,
         HotkeyService? hotkeyService = null,
         UserSettings? operatorLock = null,
-        double playlistFontSize = AppThemeManager.DefaultPlaylistFontSize)
+        double playlistFontSize = AppThemeManager.DefaultPlaylistFontSize,
+        string? deckLinkStatus = null)
     {
         InitializeComponent();
+        if (!string.IsNullOrWhiteSpace(deckLinkStatus))
+        {
+            DeckLinkStatusText.Text = $"SDI / DeckLink Hardware: {deckLinkStatus}";
+        }
 
         _initialThemeKey = AppThemeManager.NormalizeThemeKey(channelSettings.Theme);
         ResultThemeKey = _initialThemeKey;

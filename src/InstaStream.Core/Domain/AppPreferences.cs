@@ -18,6 +18,8 @@ public sealed class AppPreferences
     public string? SelectedFillerPlaylistName { get; set; }
     public double PlaylistFontSize { get; set; } = 11.0;
     public bool FollowOnAirRow { get; set; } = true;
+    public bool DeckLinkOutputEnabled { get; set; } = false;
+    public int DeckLinkDeviceIndex { get; set; } = 0;
     public Dictionary<string, double> RundownColumnWidths { get; set; } = new();
     public Dictionary<string, int> RundownColumnDisplayIndices { get; set; } = new();
 }

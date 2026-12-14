@@ -163,4 +163,187 @@ public sealed class UiAndUpdaterTests : IDisposable
             vm.Cleanup();
         }
     }
+
+    [Fact]
+    public void MainWindowViewModel_PlaylistSearch_NavigatesMatchesWrapsAndResets()
+    {
+        using var playback = new FFmpegPlaybackEngine();
+        using var output = new SimulatedOutputDevice();
+        var vm = new MainWindowViewModel(playback, output);
+        try
+        {
+            var row1 = new PlaylistItemViewModel(new MediaItem { Name = "Morning News Intro", FilePath = @"D:\Media\morning_news.mp4" }, index: 0);
+            var row2 = new PlaylistItemViewModel(new MediaItem { Name = "Commercial Break", FilePath = @"D:\Media\ads_01.mp4" }, index: 1);
+            var row3 = new PlaylistItemViewModel(new MediaItem { Name = "Evening Bulletin", FilePath = @"D:\Media\evening_news_feed.mp4" }, index: 2);
+            vm.PlaylistItems.Add(row1);
+            vm.PlaylistItems.Add(row2);
+            vm.PlaylistItems.Add(row3);
+
+            PlaylistItemViewModel? lastMatched = null;
+            vm.PlaylistSearchMatched += (_, item) => lastMatched = item;
+
+            vm.OpenPlaylistSearch();
+            Assert.True(vm.IsPlaylistSearchVisible);
+
+            // Live query matches Name (row1) and FilePath (row3)
+            vm.PlaylistSearchQuery = "news";
+            Assert.Same(row1, vm.SelectedItem);
+            Assert.Same(row1, lastMatched);
+            Assert.Equal("1 / 2", vm.PlaylistSearchMatchStatus);
+            Assert.False(vm.PlaylistSearchHasNoMatch);
+
+            // Next -> row3, Next again -> wraps to row1
+            vm.FindNextPlaylistMatch();
+            Assert.Same(row3, vm.SelectedItem);
+            Assert.Equal("2 / 2", vm.PlaylistSearchMatchStatus);
+
+            vm.FindNextPlaylistMatch();
+            Assert.Same(row1, vm.SelectedItem);
+            Assert.Equal("1 / 2", vm.PlaylistSearchMatchStatus);
+
+            // Previous wraps back to row3
+            vm.FindPreviousPlaylistMatch();
+            Assert.Same(row3, vm.SelectedItem);
+            Assert.Equal("2 / 2", vm.PlaylistSearchMatchStatus);
+
+            // Exact row # search
+            vm.PlaylistSearchQuery = "#2";
+            Assert.Same(row2, vm.SelectedItem);
+            Assert.Equal("1 / 1", vm.PlaylistSearchMatchStatus);
+
+            // Missing query indicates 0 / 0 without throwing
+            vm.PlaylistSearchQuery = "not_in_playlist";
+            Assert.Equal("0 / 0", vm.PlaylistSearchMatchStatus);
+            Assert.True(vm.PlaylistSearchHasNoMatch);
+
+            // Esc / close resets state cleanly
+            vm.ClosePlaylistSearch();
+            Assert.False(vm.IsPlaylistSearchVisible);
+            Assert.Equal(string.Empty, vm.PlaylistSearchQuery);
+            Assert.Equal(string.Empty, vm.PlaylistSearchMatchStatus);
+            Assert.False(vm.PlaylistSearchHasNoMatch);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
+    public void DeckLinkOutput_MapsDisplayModesAndTogglesViewModelState()
+    {
+        Assert.Equal(0x48703235u, DeckLinkOutputService.MapDisplayMode(DeckLinkVideoMode.HD1080p25));
+        Assert.Equal(0x48693530u, DeckLinkOutputService.MapDisplayMode(DeckLinkVideoMode.HD1080i50));
+        Assert.Equal(0x346B3530u, DeckLinkOutputService.MapDisplayMode(DeckLinkVideoMode.UHD2160p50));
+
+        using var playback = new FFmpegPlaybackEngine();
+        using var output = new SimulatedOutputDevice();
+        using var fakeDeckLink = new StubDeckLinkOutputService();
+        fakeDeckLink.Initialize(DeckLinkVideoMode.HD1080p25, 0);
+
+        var vm = new MainWindowViewModel(playback, output, deckLinkOutput: fakeDeckLink);
+        try
+        {
+            bool? savedEnabled = null;
+            int? savedIdx = null;
+            vm.DeckLinkPreferencesChanged = (en, idx) => { savedEnabled = en; savedIdx = idx; };
+
+            vm.RefreshOutputStatuses();
+            Assert.True(vm.IsDeckLinkAvailable);
+            Assert.False(vm.IsDeckLinkEnabled);
+            Assert.Equal(2, vm.DetectedDeckLinkDevices.Count);
+            Assert.Contains("DeckLink 8K Pro (1)", vm.DeckLinkMenuHeader);
+
+            vm.ToggleDeckLink();
+            Assert.True(vm.IsDeckLinkEnabled);
+            Assert.True(savedEnabled);
+            Assert.Equal(0, savedIdx);
+            Assert.Contains("SDI+", vm.OutputModeLabel);
+
+            vm.SelectDeckLinkDevice(1);
+            Assert.Equal(1, vm.SelectedDeckLinkDeviceIndex);
+            Assert.Equal(1, savedIdx);
+            Assert.Contains("DeckLink 8K Pro (2)", vm.DeckLinkMenuHeader);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
+    public void DeckLinkOutputService_RealOrHeadlessInitialization_DoesNotThrow()
+    {
+        using var dl = new DeckLinkOutputService();
+        dl.Initialize(DeckLinkVideoMode.HD1080p25, 0);
+        if (dl.IsAvailable)
+        {
+            Assert.NotEmpty(dl.DetectedDevices);
+            Assert.True(dl.SetEnabled(true), dl.StatusMessage);
+            using var frame = VideoFrame.AllocateBgra32(1920, 1080, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
+            dl.SendVideoFrame(frame, 25.0, false);
+            using var audio = AudioFrame.AllocateFloat32(48000, 2, 1920, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
+            dl.SendAudioFrame(audio, 1.0f);
+            Assert.True(dl.SetEnabled(false));
+        }
+        else
+        {
+            Assert.False(dl.IsEnabled);
+        }
+    }
+
+    private sealed class StubDeckLinkOutputService : IDeckLinkOutputService
+    {
+        private readonly string[] _devices = { "Blackmagic DeckLink 8K Pro (1)", "Blackmagic DeckLink 8K Pro (2)" };
+        public bool IsAvailable { get; private set; }
+        public bool IsEnabled { get; private set; }
+        public string ActiveDeviceName { get; private set; } = "No DeckLink";
+        public System.Collections.Generic.IReadOnlyList<string> DetectedDevices => _devices;
+        public int SelectedDeviceIndex { get; private set; }
+        public DeckLinkVideoMode CurrentVideoMode { get; private set; } = DeckLinkVideoMode.HD1080p25;
+        public string StatusMessage { get; private set; } = "DeckLink: Ready";
+        public event EventHandler<string>? StatusChanged;
+
+        public System.Collections.Generic.IReadOnlyList<string> RefreshDevices() => _devices;
+
+        public bool Initialize(DeckLinkVideoMode mode = DeckLinkVideoMode.HD1080p25, int deviceIndex = 0)
+        {
+            CurrentVideoMode = mode;
+            SelectedDeviceIndex = Math.Clamp(deviceIndex, 0, _devices.Length - 1);
+            ActiveDeviceName = _devices[SelectedDeviceIndex];
+            IsAvailable = true;
+            StatusChanged?.Invoke(this, StatusMessage);
+            return true;
+        }
+
+        public bool SetEnabled(bool enabled)
+        {
+            IsEnabled = enabled && IsAvailable;
+            StatusMessage = IsEnabled ? $"DeckLink ON: {ActiveDeviceName}" : $"DeckLink OFF: {ActiveDeviceName}";
+            StatusChanged?.Invoke(this, StatusMessage);
+            return true;
+        }
+
+        public bool SelectDevice(int deviceIndex)
+        {
+            if (deviceIndex < 0 || deviceIndex >= _devices.Length) return false;
+            SelectedDeviceIndex = deviceIndex;
+            ActiveDeviceName = _devices[deviceIndex];
+            StatusMessage = $"DeckLink: {ActiveDeviceName}";
+            StatusChanged?.Invoke(this, StatusMessage);
+            return true;
+        }
+
+        public bool SetVideoMode(DeckLinkVideoMode mode)
+        {
+            CurrentVideoMode = mode;
+            return true;
+        }
+
+        public void SendVideoFrame(IFrame frame, double frameRate = 25.0, bool isInterlaced = false) { }
+        public void SendAudioFrame(IAudioFrame frame, float gain = 1.0f) { }
+        public void SendBlackFrame(DeckLinkVideoMode? mode = null) { }
+        public void Shutdown() => IsEnabled = false;
+        public void Dispose() => Shutdown();
+    }
 }
