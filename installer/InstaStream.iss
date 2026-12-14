@@ -1,8 +1,8 @@
 ; Insta Stream 1.0 Broadcast Playout & Live NDI Automation Console - Windows Setup Script
 
 #define AppName "Insta Stream"
-#define AppVersion "1.0.5"
-#define AppFullVersion "1.0.5.0"
+#define AppVersion "1.0.6"
+#define AppFullVersion "1.0.6.0"
 #define AppPublisher "Rawaz"
 #define AppContact "rawazaziz8@gmail.com"
 #define AppExeName "InstaStream.UI.exe"
@@ -38,7 +38,7 @@ WizardImageFile=assets\wizard-large.bmp
 WizardSmallImageFile=assets\wizard-small.bmp
 WizardImageStretch=yes
 OutputDir=output
-OutputBaseFilename=InstaStreamSetup-1.0.5-x64
+OutputBaseFilename=InstaStreamSetup-1.0.6-x64
 Compression=lzma2/normal
 SolidCompression=no
 CloseApplications=yes

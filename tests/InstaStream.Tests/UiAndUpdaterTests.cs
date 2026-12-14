@@ -157,6 +157,13 @@ public sealed class UiAndUpdaterTests : IDisposable
             Assert.Equal(4, vm.PlaylistItems.Count);
             Assert.NotEqual(vm.PlaylistItems[0].MediaItem.Id, vm.PlaylistItems[1].MediaItem.Id);
             Assert.Equal(TimeSpan.FromMinutes(5), vm.PlaylistItems[1].MediaItem.InPoint);
+
+            // Verify Shift+Click range selection works both forward and backward from an anchor
+            var forwardRange = InstaStream.UI.MainWindow.ComputeShiftSelectionRange(vm.PlaylistItems, vm.PlaylistItems[1], vm.PlaylistItems[3]);
+            Assert.Equal(new[] { vm.PlaylistItems[1], vm.PlaylistItems[2], vm.PlaylistItems[3] }, forwardRange);
+
+            var backwardRange = InstaStream.UI.MainWindow.ComputeShiftSelectionRange(vm.PlaylistItems, vm.PlaylistItems[3], vm.PlaylistItems[0]);
+            Assert.Equal(new[] { vm.PlaylistItems[0], vm.PlaylistItems[1], vm.PlaylistItems[2], vm.PlaylistItems[3] }, backwardRange);
         }
         finally
         {

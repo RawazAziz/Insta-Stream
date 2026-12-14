@@ -601,6 +601,7 @@ public partial class MainWindow : Window
 
     private void RundownGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_suppressSelectionChanged) return;
         if (DataContext is MainWindowViewModel vm)
         {
             vm.SetSelectedItems(RundownGrid.SelectedItems.OfType<PlaylistItemViewModel>());
@@ -611,8 +612,10 @@ public partial class MainWindow : Window
     private Point _dragStartPoint;
     private PlaylistItemViewModel? _dragCandidateItem;
     private PlaylistItemViewModel? _pendingCollapseToItem;
+    private PlaylistItemViewModel? _selectionAnchorItem;
     private List<PlaylistItemViewModel>? _dragSelectionSnapshot;
     private DataGridRow? _dropHighlightRow;
+    private bool _suppressSelectionChanged;
 
     private static T? FindVisualAncestor<T>(DependencyObject? current) where T : DependencyObject
     {
@@ -640,6 +643,61 @@ public partial class MainWindow : Window
         return null;
     }
 
+    public static IReadOnlyList<PlaylistItemViewModel> ComputeShiftSelectionRange(
+        IList<PlaylistItemViewModel> items,
+        PlaylistItemViewModel? anchor,
+        PlaylistItemViewModel clicked)
+    {
+        int endIdx = items.IndexOf(clicked);
+        if (endIdx < 0) return Array.Empty<PlaylistItemViewModel>();
+        int startIdx = anchor != null ? items.IndexOf(anchor) : -1;
+        if (startIdx < 0) startIdx = endIdx;
+        int lo = Math.Min(startIdx, endIdx);
+        int hi = Math.Max(startIdx, endIdx);
+        var range = new List<PlaylistItemViewModel>(hi - lo + 1);
+        for (int i = lo; i <= hi; i++)
+        {
+            range.Add(items[i]);
+        }
+        return range;
+    }
+
+    private void ApplyGridMultiSelection(
+        DataGrid grid,
+        MainWindowViewModel vm,
+        IReadOnlyList<PlaylistItemViewModel> itemsToAdd,
+        PlaylistItemViewModel? activeItem,
+        bool clearExisting)
+    {
+        _suppressSelectionChanged = true;
+        try
+        {
+            if (clearExisting)
+            {
+                grid.SelectedItems.Clear();
+            }
+            if (activeItem != null && !grid.SelectedItems.Contains(activeItem))
+            {
+                grid.SelectedItems.Add(activeItem);
+            }
+            foreach (var item in itemsToAdd)
+            {
+                if (!grid.SelectedItems.Contains(item))
+                {
+                    grid.SelectedItems.Add(item);
+                }
+            }
+        }
+        finally
+        {
+            _suppressSelectionChanged = false;
+        }
+
+        var ordered = grid.SelectedItems.OfType<PlaylistItemViewModel>().OrderBy(i => i.Index).ToList();
+        _dragSelectionSnapshot = ordered;
+        vm.SetSelectedItems(ordered);
+    }
+
     private void RundownGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         _dragCandidateItem = null;
@@ -662,12 +720,41 @@ public partial class MainWindow : Window
         var row = FindVisualAncestor<DataGridRow>(dep);
         if (row?.Item is not PlaylistItemViewModel rowVm) return;
 
-        bool modifiersHeld = (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0;
-        if (modifiersHeld) return;
+        var mods = Keyboard.Modifiers;
+        bool ctrlHeld = (mods & ModifierKeys.Control) != 0;
+        bool shiftHeld = (mods & ModifierKeys.Shift) != 0;
 
-        // Manage plain single-row selection cleanly without DataGrid drag-selection stealing mouse capture
-        if (row.IsSelected && grid.SelectedItems.Count > 1)
+        if (shiftHeld)
         {
+            var anchor = (_selectionAnchorItem != null && vm.PlaylistItems.Contains(_selectionAnchorItem))
+                ? _selectionAnchorItem
+                : (vm.SelectedItem != null && vm.PlaylistItems.Contains(vm.SelectedItem) ? vm.SelectedItem : rowVm);
+            _selectionAnchorItem = anchor;
+            var range = ComputeShiftSelectionRange(vm.PlaylistItems, anchor, rowVm);
+            ApplyGridMultiSelection(grid, vm, range, activeItem: rowVm, clearExisting: !ctrlHeld);
+        }
+        else if (ctrlHeld)
+        {
+            _suppressSelectionChanged = true;
+            try
+            {
+                if (grid.SelectedItems.Contains(rowVm))
+                    grid.SelectedItems.Remove(rowVm);
+                else
+                    grid.SelectedItems.Add(rowVm);
+            }
+            finally
+            {
+                _suppressSelectionChanged = false;
+            }
+            _selectionAnchorItem = rowVm;
+            var ordered = grid.SelectedItems.OfType<PlaylistItemViewModel>().OrderBy(i => i.Index).ToList();
+            _dragSelectionSnapshot = ordered;
+            vm.SetSelectedItems(ordered);
+        }
+        else if (row.IsSelected && grid.SelectedItems.Count > 1)
+        {
+            _selectionAnchorItem = rowVm;
             _pendingCollapseToItem = rowVm;
             _dragSelectionSnapshot = grid.SelectedItems.OfType<PlaylistItemViewModel>()
                 .OrderBy(i => i.Index)
@@ -675,12 +762,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            grid.SelectedItems.Clear();
-            grid.SelectedItem = rowVm;
-            row.IsSelected = true;
-            vm.SelectedItem = rowVm;
-            _dragSelectionSnapshot = new List<PlaylistItemViewModel> { rowVm };
-            vm.SetSelectedItems(_dragSelectionSnapshot);
+            _selectionAnchorItem = rowVm;
+            ApplyGridMultiSelection(grid, vm, new[] { rowVm }, activeItem: rowVm, clearExisting: true);
         }
 
         _dragStartPoint = e.GetPosition(grid);
@@ -699,10 +782,8 @@ public partial class MainWindow : Window
         if (_pendingCollapseToItem != null && DataContext is MainWindowViewModel vm)
         {
             var clicked = _pendingCollapseToItem;
-            RundownGrid.SelectedItems.Clear();
-            RundownGrid.SelectedItem = clicked;
-            vm.SelectedItem = clicked;
-            vm.SetSelectedItems(new[] { clicked });
+            _selectionAnchorItem = clicked;
+            ApplyGridMultiSelection(RundownGrid, vm, new[] { clicked }, activeItem: clicked, clearExisting: true);
         }
 
         _pendingCollapseToItem = null;
@@ -863,12 +944,24 @@ public partial class MainWindow : Window
     private void RestoreGridSelection(IReadOnlyList<PlaylistItemViewModel> items)
     {
         if (items.Count == 0) return;
-        RundownGrid.SelectedItems.Clear();
-        foreach (var item in items)
+        _selectionAnchorItem = items[0];
+        _suppressSelectionChanged = true;
+        try
         {
-            RundownGrid.SelectedItems.Add(item);
+            RundownGrid.SelectedItems.Clear();
+            foreach (var item in items)
+            {
+                RundownGrid.SelectedItems.Add(item);
+            }
         }
-        RundownGrid.SelectedItem = items[0];
+        finally
+        {
+            _suppressSelectionChanged = false;
+        }
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.SetSelectedItems(RundownGrid.SelectedItems.OfType<PlaylistItemViewModel>());
+        }
         RundownGrid.ScrollIntoView(items[0]);
     }
 
@@ -1526,6 +1619,7 @@ public partial class MainWindow : Window
             if (row?.Item is PlaylistItemViewModel rowVm && !row.IsSelected)
             {
                 // Preserve multi-selection when right-clicking inside selected range; select single row only if unselected
+                _selectionAnchorItem = rowVm;
                 grid.SelectedItems.Clear();
                 row.IsSelected = true;
                 grid.SelectedItem = rowVm;
