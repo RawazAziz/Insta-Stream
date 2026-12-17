@@ -62,11 +62,11 @@
                         <MenuItem Header="Exit" Click="ExitMenuItem_Click"/>
                     </MenuItem>
 
-                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Tools">
+                    <MenuItem Style="{StaticResource StudioTopMenuItem}" Header="Tools" SubmenuOpened="ToolsMenuItem_SubmenuOpened">
                         <MenuItem Header="Channel &amp; Theme Settings..." Command="{Binding OpenSettingsCommand}"/>
                         <Separator/>
                         <MenuItem Header="NDI Network Output" IsCheckable="True" Command="{Binding ToggleNdiCommand}" IsChecked="{Binding IsNdiEnabled, Mode=OneWay}"/>
-                        <MenuItem Header="{Binding DeckLinkMenuHeader}" IsCheckable="True" Command="{Binding ToggleDeckLinkCommand}" IsChecked="{Binding IsDeckLinkEnabled, Mode=OneWay}" IsEnabled="{Binding IsDeckLinkAvailable}"/>
+                        <MenuItem Header="{Binding DeckLinkMenuHeader}" IsCheckable="True" IsChecked="{Binding IsDeckLinkOutputChecked, Mode=TwoWay}" IsEnabled="{Binding IsDeckLinkAvailable}"/>
                         <MenuItem x:Name="DeckLinkPortMenuItem" Header="DeckLink Output Port" Visibility="{Binding IsDeckLinkAvailable, Converter={StaticResource BoolToVisConverter}}" SubmenuOpened="DeckLinkPortMenuItem_SubmenuOpened"/>
                         <MenuItem Header="Full Screen Output" IsCheckable="True" IsChecked="{Binding IsFullscreenOutputActive, Mode=TwoWay}"/>
                         <MenuItem Header="Operator Safety Lock" IsCheckable="True" Command="{Binding ToggleOperatorLockCommand}" IsChecked="{Binding IsOperatorLocked, Mode=OneWay}"/>

@@ -981,12 +981,30 @@ public partial class MainWindow : Window
         Close();
     }
 
-    private void DeckLinkPortMenuItem_SubmenuOpened(object sender, RoutedEventArgs e)
+    private async void ToolsMenuItem_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm && ReferenceEquals(e.OriginalSource, sender))
+        {
+            await vm.RefreshDeckLinkDevicesAsync();
+        }
+    }
+
+    private async void DeckLinkPortMenuItem_SubmenuOpened(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem parent || DataContext is not MainWindowViewModel vm) return;
+
+        // Populate from the last snapshot immediately; rebuild once the background query has finished.
+        PopulateDeckLinkPortMenu(parent, vm);
+        await vm.RefreshDeckLinkDevicesAsync();
+        if (parent.IsSubmenuOpen) PopulateDeckLinkPortMenu(parent, vm);
+    }
+
+    private void PopulateDeckLinkPortMenu(MenuItem parent, MainWindowViewModel vm)
+    {
         parent.Items.Clear();
 
         var devices = vm.DetectedDeckLinkDevices;
+        var busyStates = vm.DetectedDeckLinkBusyStates;
         if (devices.Count == 0)
         {
             parent.Items.Add(new MenuItem { Header = "(No DeckLink card detected)", IsEnabled = false });
@@ -996,9 +1014,10 @@ public partial class MainWindow : Window
         for (int i = 0; i < devices.Count; i++)
         {
             int idx = i;
+            bool isBusy = i < busyStates.Count && busyStates[i];
             var item = new MenuItem
             {
-                Header = devices[i],
+                Header = isBusy ? $"{devices[i]} (In Use)" : devices[i],
                 IsCheckable = true,
                 IsChecked = vm.SelectedDeckLinkDeviceIndex == idx
             };

@@ -1,9 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using InstaStream.Core.Domain;
 using InstaStream.Core.Interfaces;
-using InstaStream.Engine.Playback;
 
 namespace InstaStream.Engine.Output;
 
@@ -13,6 +14,7 @@ public interface IDeckLinkOutputService : IDisposable
     bool IsEnabled { get; }
     string ActiveDeviceName { get; }
     IReadOnlyList<string> DetectedDevices { get; }
+    IReadOnlyList<bool> DetectedDeviceBusyStates { get; }
     int SelectedDeviceIndex { get; }
     DeckLinkVideoMode CurrentVideoMode { get; }
     string StatusMessage { get; }
@@ -31,14 +33,18 @@ public interface IDeckLinkOutputService : IDisposable
 
 /// <summary>
 /// Native Blackmagic DeckLink SDI/HDMI hardware output using Desktop Video COM interop (DeckLinkAPI64.dll).
-/// Auto-detects playback-capable DeckLink devices/ports and degrades cleanly when no driver or card is installed.
+/// Runs all COM calls in an MTA apartment so WPF STA callers and background MTA playback loops never trigger
+/// cross-apartment E_NOINTERFACE failures, auto-detects free playback ports, and degrades harmlessly when absent.
 /// </summary>
 public sealed class DeckLinkOutputService : IDeckLinkOutputService
 {
     private static readonly Guid ClsidDeckLinkIterator = new("ba6c6f44-6da5-4dce-94aa-ee2d1372a676");
 
     private const uint BmdDeckLinkVideoIoSupport = 0x76696F73; // 'vios'
+    private const uint BmdDeckLinkDuplex = 0x64757078; // 'dupx'
+    private const long BmdDuplexInactive = 0x6478696E; // 'dxin'
     private const long BmdDeviceSupportsPlayback = 0x00000002;
+    private const uint BmdDeckLinkStatusBusy = 0x62757379; // 'busy'
     private const uint BmdFormat8BitBgra = 0x42475241; // 'BGRA'
     private const uint BmdFrameFlagDefault = 0x00000000;
     private const uint BmdVideoOutputFlagDefault = 0x00000000;
@@ -49,12 +55,14 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     private readonly object _lock = new();
     private readonly List<string> _detectedDevices = new();
+    private readonly List<bool> _deviceBusyStates = new();
 
     private IDeckLink? _activeDevice;
     private IDeckLinkOutput? _activeOutput;
     private IDeckLinkMutableVideoFrame? _reusableFrame;
     private int _frameWidth;
     private int _frameHeight;
+    private readonly DeckLinkAudioResampler _audioResampler = new();
     private IntPtr _pcm16Buffer = IntPtr.Zero;
     private int _pcm16CapacityBytes;
 
@@ -63,6 +71,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
     private int _selectedDeviceIndex;
     private DeckLinkVideoMode _currentMode = DeckLinkVideoMode.HD1080p25;
     private bool _disposed;
+    private bool _loggedSendFailure;
 
     public bool EnableSoftLimiter { get; set; } = true;
     public bool IsAvailable => _isAvailable;
@@ -75,6 +84,13 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
             lock (_lock) return _detectedDevices.ToArray();
         }
     }
+    public IReadOnlyList<bool> DetectedDeviceBusyStates
+    {
+        get
+        {
+            lock (_lock) return _deviceBusyStates.ToArray();
+        }
+    }
     public int SelectedDeviceIndex => _selectedDeviceIndex;
     public DeckLinkVideoMode CurrentVideoMode => _currentMode;
     public string StatusMessage { get; private set; } = "DeckLink: Not Checked";
@@ -83,156 +99,220 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     public IReadOnlyList<string> RefreshDevices()
     {
-        lock (_lock)
+        string? pendingStatus = null;
+        string[] snapshot;
+        RunOnMta(() =>
         {
-            _detectedDevices.Clear();
-            var devices = EnumeratePlaybackDevicesInternal();
-            foreach (var d in devices)
+            lock (_lock)
             {
-                _detectedDevices.Add(d.Name);
-                ReleaseCom(d.Device);
-            }
+                _detectedDevices.Clear();
+                _deviceBusyStates.Clear();
 
-            _isAvailable = _detectedDevices.Count > 0;
-            if (!_isAvailable)
-            {
-                ActiveDeviceName = "No DeckLink";
-                UpdateStatus("DeckLink: No playback card detected");
-            }
-            else if (_selectedDeviceIndex < 0 || _selectedDeviceIndex >= _detectedDevices.Count)
-            {
-                _selectedDeviceIndex = 0;
-                ActiveDeviceName = _detectedDevices[0];
-            }
-            else
-            {
-                ActiveDeviceName = _detectedDevices[_selectedDeviceIndex];
-            }
+                var devices = EnumeratePlaybackDevicesInternal();
+                foreach (var d in devices)
+                {
+                    _detectedDevices.Add(d.Name);
+                    // Active output held by this service itself shouldn't mark our own chosen port as externally busy.
+                    bool busyByOther = d.IsBusy && !(_isEnabled && _selectedDeviceIndex == _detectedDevices.Count - 1);
+                    _deviceBusyStates.Add(busyByOther);
+                    ReleaseCom(d.Device);
+                }
 
-            return _detectedDevices.ToArray();
-        }
+                _isAvailable = _detectedDevices.Count > 0;
+                if (!_isAvailable)
+                {
+                    ActiveDeviceName = "No DeckLink";
+                    pendingStatus = SetStatusLocked("DeckLink: No playback card detected");
+                }
+                else
+                {
+                    if (_selectedDeviceIndex < 0 || _selectedDeviceIndex >= _detectedDevices.Count)
+                    {
+                        int firstFree = _deviceBusyStates.IndexOf(false);
+                        _selectedDeviceIndex = firstFree >= 0 ? firstFree : 0;
+                    }
+                    ActiveDeviceName = _detectedDevices[_selectedDeviceIndex];
+                    if (!_isEnabled)
+                    {
+                        pendingStatus = SetStatusLocked($"DeckLink Ready: {ActiveDeviceName} (Standby)");
+                    }
+                }
+            }
+        });
+
+        lock (_lock) snapshot = _detectedDevices.ToArray();
+        if (pendingStatus != null) StatusChanged?.Invoke(this, pendingStatus);
+        return snapshot;
     }
 
     public bool Initialize(DeckLinkVideoMode mode = DeckLinkVideoMode.HD1080p25, int deviceIndex = 0)
     {
-        lock (_lock)
+        string? pendingStatus = null;
+        bool ok = RunOnMta(() =>
         {
-            if (_disposed) return false;
-            _currentMode = mode;
-            _selectedDeviceIndex = Math.Max(0, deviceIndex);
-
-            RefreshDevices();
-            if (!_isAvailable)
+            lock (_lock)
             {
-                return false;
-            }
+                if (_disposed) return false;
+                _currentMode = mode;
+                _selectedDeviceIndex = Math.Max(0, deviceIndex);
 
-            if (_selectedDeviceIndex >= _detectedDevices.Count)
-            {
-                _selectedDeviceIndex = 0;
-            }
+                RefreshDevicesInternalLocked();
+                if (!_isAvailable)
+                {
+                    pendingStatus = SetStatusLocked("DeckLink: No playback card detected");
+                    return false;
+                }
 
-            ActiveDeviceName = _detectedDevices[_selectedDeviceIndex];
-            UpdateStatus(_isEnabled
-                ? $"DeckLink Active: {ActiveDeviceName} ({VideoModeCatalog.Resolve(_currentMode).ShortCode})"
-                : $"DeckLink Ready: {ActiveDeviceName} (Standby)");
-            return true;
-        }
+                if (_selectedDeviceIndex >= _detectedDevices.Count)
+                {
+                    _selectedDeviceIndex = 0;
+                }
+
+                // If saved port is currently held by another app while another port is free, pick the free port.
+                if (!_isEnabled && _deviceBusyStates[_selectedDeviceIndex])
+                {
+                    int firstFree = _deviceBusyStates.IndexOf(false);
+                    if (firstFree >= 0) _selectedDeviceIndex = firstFree;
+                }
+
+                ActiveDeviceName = _detectedDevices[_selectedDeviceIndex];
+                pendingStatus = SetStatusLocked(_isEnabled
+                    ? $"DeckLink ON: {ActiveDeviceName} ({VideoModeCatalog.Resolve(_currentMode).ShortCode})"
+                    : $"DeckLink Ready: {ActiveDeviceName} (Standby)");
+                return true;
+            }
+        });
+
+        if (pendingStatus != null) StatusChanged?.Invoke(this, pendingStatus);
+        return ok;
     }
 
     public bool SetEnabled(bool enabled)
     {
-        lock (_lock)
+        string? pendingStatus = null;
+        bool ok = RunOnMta(() =>
         {
-            if (_disposed) return false;
-
-            if (!enabled)
+            lock (_lock)
             {
-                DisableOutputLocked();
-                _isEnabled = false;
-                UpdateStatus(_isAvailable
-                    ? $"DeckLink OFF: {ActiveDeviceName}"
-                    : "DeckLink: No playback card detected");
-                return true;
-            }
+                if (_disposed) return false;
 
-            if (!_isAvailable)
-            {
-                RefreshDevices();
+                if (!enabled)
+                {
+                    DisableOutputLocked();
+                    _isEnabled = false;
+                    _loggedSendFailure = false;
+                    pendingStatus = SetStatusLocked(_isAvailable
+                        ? $"DeckLink OFF: {ActiveDeviceName}"
+                        : "DeckLink: No playback card detected");
+                    return true;
+                }
+
                 if (!_isAvailable)
                 {
+                    RefreshDevicesInternalLocked();
+                    if (!_isAvailable)
+                    {
+                        _isEnabled = false;
+                        pendingStatus = SetStatusLocked("DeckLink: No playback card detected");
+                        return false;
+                    }
+                }
+
+                if (!OpenAndStartOutputLocked(_selectedDeviceIndex, _currentMode, out var errorMsg))
+                {
                     _isEnabled = false;
+                    pendingStatus = SetStatusLocked(errorMsg ?? $"DeckLink unavailable on {ActiveDeviceName}");
                     return false;
                 }
-            }
 
-            if (!OpenAndStartOutputLocked(_selectedDeviceIndex, _currentMode))
-            {
-                _isEnabled = false;
-                return false;
+                _isEnabled = true;
+                _loggedSendFailure = false;
+                var spec = VideoModeCatalog.Resolve(_currentMode);
+                pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
+                SendBlackFrameLocked(_currentMode);
+                return true;
             }
+        });
 
-            _isEnabled = true;
-            var spec = VideoModeCatalog.Resolve(_currentMode);
-            UpdateStatus($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
-            SendBlackFrameLocked(_currentMode);
-            return true;
-        }
+        if (pendingStatus != null) StatusChanged?.Invoke(this, pendingStatus);
+        return ok;
     }
 
     public bool SelectDevice(int deviceIndex)
     {
-        lock (_lock)
+        string? pendingStatus = null;
+        bool ok = RunOnMta(() =>
         {
-            if (_disposed) return false;
-            if (!_isAvailable) RefreshDevices();
-            if (deviceIndex < 0 || deviceIndex >= _detectedDevices.Count) return false;
-
-            _selectedDeviceIndex = deviceIndex;
-            ActiveDeviceName = _detectedDevices[deviceIndex];
-
-            if (_isEnabled)
+            lock (_lock)
             {
-                DisableOutputLocked();
-                if (!OpenAndStartOutputLocked(_selectedDeviceIndex, _currentMode))
+                if (_disposed) return false;
+                if (!_isAvailable) RefreshDevicesInternalLocked();
+                if (deviceIndex < 0 || deviceIndex >= _detectedDevices.Count) return false;
+
+                int previousIndex = _selectedDeviceIndex;
+                _selectedDeviceIndex = deviceIndex;
+                ActiveDeviceName = _detectedDevices[deviceIndex];
+
+                if (_isEnabled)
                 {
-                    _isEnabled = false;
-                    return false;
+                    DisableOutputLocked();
+                    if (!OpenAndStartOutputLocked(_selectedDeviceIndex, _currentMode, out var errorMsg))
+                    {
+                        _selectedDeviceIndex = previousIndex;
+                        if (previousIndex >= 0 && previousIndex < _detectedDevices.Count)
+                        {
+                            ActiveDeviceName = _detectedDevices[previousIndex];
+                        }
+                        _isEnabled = false;
+                        pendingStatus = SetStatusLocked(errorMsg ?? $"DeckLink port '{_detectedDevices[deviceIndex]}' is busy or unavailable.");
+                        return false;
+                    }
+                    var spec = VideoModeCatalog.Resolve(_currentMode);
+                    pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
+                    SendBlackFrameLocked(_currentMode);
                 }
-                var spec = VideoModeCatalog.Resolve(_currentMode);
-                UpdateStatus($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
-                SendBlackFrameLocked(_currentMode);
+                else
+                {
+                    pendingStatus = SetStatusLocked($"DeckLink Ready: {ActiveDeviceName} (Standby)");
+                }
+                return true;
             }
-            else
-            {
-                UpdateStatus($"DeckLink Ready: {ActiveDeviceName} (Standby)");
-            }
-            return true;
-        }
+        });
+
+        if (pendingStatus != null) StatusChanged?.Invoke(this, pendingStatus);
+        return ok;
     }
 
     public bool SetVideoMode(DeckLinkVideoMode mode)
     {
-        lock (_lock)
+        string? pendingStatus = null;
+        bool ok = RunOnMta(() =>
         {
-            if (_disposed) return false;
-            if (_currentMode == mode && (!_isEnabled || _activeOutput != null)) return true;
-
-            _currentMode = mode;
-            if (!_isEnabled) return true;
-
-            DisableOutputLocked();
-            if (!OpenAndStartOutputLocked(_selectedDeviceIndex, _currentMode))
+            lock (_lock)
             {
-                _isEnabled = false;
-                return false;
-            }
+                if (_disposed) return false;
+                if (_currentMode == mode && (!_isEnabled || _activeOutput != null)) return true;
 
-            var spec = VideoModeCatalog.Resolve(_currentMode);
-            UpdateStatus($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
-            SendBlackFrameLocked(_currentMode);
-            return true;
-        }
+                _currentMode = mode;
+                if (!_isEnabled) return true;
+
+                DisableOutputLocked();
+                if (!OpenAndStartOutputLocked(_selectedDeviceIndex, _currentMode, out var errorMsg))
+                {
+                    _isEnabled = false;
+                    pendingStatus = SetStatusLocked(errorMsg ?? $"DeckLink rejected {VideoModeCatalog.Resolve(mode).ShortCode}");
+                    return false;
+                }
+
+                var spec = VideoModeCatalog.Resolve(_currentMode);
+                pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
+                SendBlackFrameLocked(_currentMode);
+                return true;
+            }
+        });
+
+        if (pendingStatus != null) StatusChanged?.Invoke(this, pendingStatus);
+        return ok;
     }
 
     public unsafe void SendVideoFrame(IFrame frame, double frameRate = 25.0, bool isInterlaced = false)
@@ -240,65 +320,84 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         if (frame == null || frame.Data == IntPtr.Zero || frame.Width <= 0 || frame.Height <= 0)
             return;
 
-        lock (_lock)
+        RunOnMta(() =>
         {
-            if (_disposed || !_isEnabled || _activeOutput == null)
-                return;
-
-            var spec = VideoModeCatalog.Resolve(_currentMode);
-            if (!EnsureVideoFrameLocked(spec.Width, spec.Height))
-                return;
-
-            var buffer = _reusableFrame as IDeckLinkVideoBuffer;
-            if (buffer == null) return;
-
-            int hr = buffer.StartAccess(BmdBufferAccessWrite);
-            if (hr != 0) return;
-
-            try
+            lock (_lock)
             {
-                hr = buffer.GetBytes(out IntPtr dstPtr);
-                if (hr != 0 || dstPtr == IntPtr.Zero) return;
+                if (_disposed || !_isEnabled || _activeOutput == null)
+                    return;
 
-                int dstStride = _frameWidth * 4;
-                int srcStride = frame.Stride > 0 ? frame.Stride : frame.Width * 4;
-
-                if (frame.Width == _frameWidth && frame.Height == _frameHeight && srcStride == dstStride)
+                try
                 {
-                    long totalBytes = (long)dstStride * _frameHeight;
-                    Buffer.MemoryCopy((void*)frame.Data, (void*)dstPtr, totalBytes, totalBytes);
-                }
-                else
-                {
-                    uint* pClear = (uint*)dstPtr;
-                    int clearPixels = _frameWidth * _frameHeight;
-                    for (int i = 0; i < clearPixels; i++) pClear[i] = 0xFF000000u;
+                    var spec = VideoModeCatalog.Resolve(_currentMode);
+                    if (!EnsureVideoFrameLocked(spec.Width, spec.Height))
+                        return;
 
-                    int copyW = Math.Min(frame.Width, _frameWidth);
-                    int copyH = Math.Min(frame.Height, _frameHeight);
-                    int copyBytes = copyW * 4;
-                    int dstOffsetX = (_frameWidth - copyW) / 2;
-                    int dstOffsetY = (_frameHeight - copyH) / 2;
+                    var buffer = _reusableFrame as IDeckLinkVideoBuffer;
+                    if (buffer == null) return;
 
-                    byte* pSrcBase = (byte*)frame.Data;
-                    byte* pDstBase = (byte*)dstPtr;
-                    for (int y = 0; y < copyH; y++)
+                    int hr = buffer.StartAccess(BmdBufferAccessWrite);
+                    if (hr != 0) return;
+
+                    try
                     {
-                        Buffer.MemoryCopy(
-                            pSrcBase + (y * srcStride),
-                            pDstBase + ((dstOffsetY + y) * dstStride) + (dstOffsetX * 4),
-                            copyBytes,
-                            copyBytes);
+                        hr = buffer.GetBytes(out IntPtr dstPtr);
+                        if (hr != 0 || dstPtr == IntPtr.Zero) return;
+
+                        int dstStride = _frameWidth * 4;
+                        int srcStride = frame.Stride > 0 ? frame.Stride : frame.Width * 4;
+
+                        if (frame.Width == _frameWidth && frame.Height == _frameHeight && srcStride == dstStride)
+                        {
+                            long totalBytes = (long)dstStride * _frameHeight;
+                            Buffer.MemoryCopy((void*)frame.Data, (void*)dstPtr, totalBytes, totalBytes);
+                        }
+                        else
+                        {
+                            uint* pClear = (uint*)dstPtr;
+                            int clearPixels = _frameWidth * _frameHeight;
+                            for (int i = 0; i < clearPixels; i++) pClear[i] = 0xFF000000u;
+
+                            int copyW = Math.Min(frame.Width, _frameWidth);
+                            int copyH = Math.Min(frame.Height, _frameHeight);
+                            int copyBytes = copyW * 4;
+                            int dstOffsetX = (_frameWidth - copyW) / 2;
+                            int dstOffsetY = (_frameHeight - copyH) / 2;
+
+                            byte* pSrcBase = (byte*)frame.Data;
+                            byte* pDstBase = (byte*)dstPtr;
+                            for (int y = 0; y < copyH; y++)
+                            {
+                                Buffer.MemoryCopy(
+                                    pSrcBase + (y * srcStride),
+                                    pDstBase + ((dstOffsetY + y) * dstStride) + (dstOffsetX * 4),
+                                    copyBytes,
+                                    copyBytes);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        buffer.EndAccess(BmdBufferAccessWrite);
+                    }
+
+                    int dispHr = _activeOutput.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
+                    if (dispHr < 0 && !_loggedSendFailure)
+                    {
+                        _loggedSendFailure = true;
+                        AppLog.Warn("DeckLinkOutput", $"DisplayVideoFrameSync failed on '{ActiveDeviceName}': 0x{dispHr:X8}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!_loggedSendFailure)
+                    {
+                        _loggedSendFailure = true;
+                        AppLog.Warn("DeckLinkOutput", $"SendVideoFrame error on '{ActiveDeviceName}'.", ex);
                     }
                 }
             }
-            finally
-            {
-                buffer.EndAccess(BmdBufferAccessWrite);
-            }
-
-            _activeOutput.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
-        }
+        });
     }
 
     public unsafe void SendAudioFrame(IAudioFrame frame, float gain = 1.0f)
@@ -306,103 +405,130 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         if (frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0 || frame.Channels <= 0)
             return;
 
-        lock (_lock)
+        RunOnMta(() =>
         {
-            if (_disposed || !_isEnabled || _activeOutput == null)
-                return;
-
-            int samples = frame.Samples;
-            int outChannels = 2;
-            int neededBytes = samples * outChannels * sizeof(short);
-            if (_pcm16Buffer == IntPtr.Zero || _pcm16CapacityBytes < neededBytes)
+            lock (_lock)
             {
-                if (_pcm16Buffer != IntPtr.Zero) Marshal.FreeHGlobal(_pcm16Buffer);
-                _pcm16Buffer = Marshal.AllocHGlobal(neededBytes);
-                _pcm16CapacityBytes = neededBytes;
-            }
+                if (_disposed || !_isEnabled || _activeOutput == null)
+                    return;
 
-            float* pSrc = (float*)frame.Data;
-            short* pDst = (short*)_pcm16Buffer;
-            float absGain = MathF.Max(0f, gain);
-            int srcChannels = frame.Channels;
-
-            if (frame.Format == AudioSampleFormat.FLTP)
-            {
-                float* ch0 = pSrc;
-                float* ch1 = srcChannels > 1 ? pSrc + samples : pSrc;
-                for (int s = 0; s < samples; s++)
+                try
                 {
-                    float l = AudioFrame.SoftLimitSample(ch0[s] * absGain, EnableSoftLimiter);
-                    float r = AudioFrame.SoftLimitSample(ch1[s] * absGain, EnableSoftLimiter);
-                    pDst[s * 2] = (short)Math.Clamp(l * 32767f, -32768f, 32767f);
-                    pDst[s * 2 + 1] = (short)Math.Clamp(r * 32767f, -32768f, 32767f);
+                    int srcRate = frame.SampleRate > 0 ? frame.SampleRate : (int)BmdAudioSampleRate48kHz;
+                    int neededBytes = DeckLinkAudioResampler.MaximumOutputBytes(frame.Samples, srcRate);
+                    if (_pcm16Buffer == IntPtr.Zero || _pcm16CapacityBytes < neededBytes)
+                    {
+                        if (_pcm16Buffer != IntPtr.Zero) Marshal.FreeHGlobal(_pcm16Buffer);
+                        _pcm16Buffer = Marshal.AllocHGlobal(neededBytes);
+                        _pcm16CapacityBytes = neededBytes;
+                    }
+
+                    int outFrames = _audioResampler.Process(
+                        frame,
+                        _pcm16Buffer,
+                        _pcm16CapacityBytes,
+                        gain,
+                        EnableSoftLimiter);
+                    if (outFrames <= 0) return;
+
+                    int hr = _activeOutput.WriteAudioSamplesSync(_pcm16Buffer, (uint)outFrames, out _);
+                    if (hr < 0 && !_loggedSendFailure)
+                    {
+                        _loggedSendFailure = true;
+                        AppLog.Warn("DeckLinkOutput", $"WriteAudioSamplesSync failed on '{ActiveDeviceName}': 0x{hr:X8}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!_loggedSendFailure)
+                    {
+                        _loggedSendFailure = true;
+                        AppLog.Warn("DeckLinkOutput", $"SendAudioFrame error on '{ActiveDeviceName}'.", ex);
+                    }
                 }
             }
-            else
-            {
-                for (int s = 0; s < samples; s++)
-                {
-                    int baseIdx = s * srcChannels;
-                    float l = AudioFrame.SoftLimitSample(pSrc[baseIdx] * absGain, EnableSoftLimiter);
-                    float r = srcChannels > 1
-                        ? AudioFrame.SoftLimitSample(pSrc[baseIdx + 1] * absGain, EnableSoftLimiter)
-                        : l;
-                    pDst[s * 2] = (short)Math.Clamp(l * 32767f, -32768f, 32767f);
-                    pDst[s * 2 + 1] = (short)Math.Clamp(r * 32767f, -32768f, 32767f);
-                }
-            }
-
-            _activeOutput.WriteAudioSamplesSync(_pcm16Buffer, (uint)samples, out _);
-        }
+        });
     }
 
     public void SendBlackFrame(DeckLinkVideoMode? mode = null)
     {
-        lock (_lock)
+        RunOnMta(() =>
         {
-            if (_disposed || !_isEnabled || _activeOutput == null) return;
-            SendBlackFrameLocked(mode ?? _currentMode);
-        }
+            lock (_lock)
+            {
+                if (_disposed || !_isEnabled || _activeOutput == null) return;
+                SendBlackFrameLocked(mode ?? _currentMode);
+            }
+        });
     }
 
     private unsafe void SendBlackFrameLocked(DeckLinkVideoMode mode)
     {
-        var spec = VideoModeCatalog.Resolve(mode);
-        if (!EnsureVideoFrameLocked(spec.Width, spec.Height)) return;
-        if (_reusableFrame is not IDeckLinkVideoBuffer buffer) return;
-
-        if (buffer.StartAccess(BmdBufferAccessWrite) != 0) return;
         try
         {
-            if (buffer.GetBytes(out IntPtr dstPtr) == 0 && dstPtr != IntPtr.Zero)
-            {
-                uint* pPixels = (uint*)dstPtr;
-                int count = _frameWidth * _frameHeight;
-                for (int i = 0; i < count; i++) pPixels[i] = 0xFF000000u;
-            }
-        }
-        finally
-        {
-            buffer.EndAccess(BmdBufferAccessWrite);
-        }
+            var spec = VideoModeCatalog.Resolve(mode);
+            if (!EnsureVideoFrameLocked(spec.Width, spec.Height)) return;
+            if (_reusableFrame is not IDeckLinkVideoBuffer buffer) return;
 
-        _activeOutput?.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
+            if (buffer.StartAccess(BmdBufferAccessWrite) != 0) return;
+            try
+            {
+                if (buffer.GetBytes(out IntPtr dstPtr) == 0 && dstPtr != IntPtr.Zero)
+                {
+                    uint* pPixels = (uint*)dstPtr;
+                    int count = _frameWidth * _frameHeight;
+                    for (int i = 0; i < count; i++) pPixels[i] = 0xFF000000u;
+                }
+            }
+            finally
+            {
+                buffer.EndAccess(BmdBufferAccessWrite);
+            }
+
+            _activeOutput?.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DeckLinkOutput", $"SendBlackFrame failed on '{ActiveDeviceName}'.", ex);
+        }
     }
 
-    private bool OpenAndStartOutputLocked(int deviceIndex, DeckLinkVideoMode mode)
+    private void RefreshDevicesInternalLocked()
     {
+        _detectedDevices.Clear();
+        _deviceBusyStates.Clear();
+
+        var devices = EnumeratePlaybackDevicesInternal();
+        foreach (var d in devices)
+        {
+            _detectedDevices.Add(d.Name);
+            _deviceBusyStates.Add(d.IsBusy);
+            ReleaseCom(d.Device);
+        }
+
+        _isAvailable = _detectedDevices.Count > 0;
+        if (!_isAvailable)
+        {
+            ActiveDeviceName = "No DeckLink";
+        }
+    }
+
+    private bool OpenAndStartOutputLocked(int deviceIndex, DeckLinkVideoMode mode, out string? errorMsg)
+    {
+        errorMsg = null;
         DisableOutputLocked();
 
         var devices = EnumeratePlaybackDevicesInternal();
         if (devices.Count == 0 || deviceIndex < 0 || deviceIndex >= devices.Count)
         {
             foreach (var d in devices) ReleaseCom(d.Device);
-            UpdateStatus("DeckLink: Selected port not found");
+            errorMsg = "DeckLink: Selected port not found";
             return false;
         }
 
         IDeckLink? chosen = null;
         string chosenName = devices[deviceIndex].Name;
+        bool chosenBusy = devices[deviceIndex].IsBusy;
         for (int i = 0; i < devices.Count; i++)
         {
             if (i == deviceIndex) chosen = devices[i].Device;
@@ -412,7 +538,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         if (chosen is not IDeckLinkOutput output)
         {
             ReleaseCom(chosen);
-            UpdateStatus($"DeckLink Error: '{chosenName}' does not expose IDeckLinkOutput");
+            errorMsg = $"DeckLink Error: '{chosenName}' does not support video output";
             return false;
         }
 
@@ -422,8 +548,10 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         {
             ReleaseCom(output);
             ReleaseCom(chosen);
-            UpdateStatus($"DeckLink Error: {chosenName} rejected {VideoModeCatalog.Resolve(mode).ShortCode} (0x{hr:X8})");
-            AppLog.Warn("DeckLinkOutput", $"EnableVideoOutput failed on {chosenName} for {mode}: 0x{hr:X8}");
+            errorMsg = chosenBusy
+                ? $"DeckLink '{chosenName}' is in use by another app — select a free port in Tools"
+                : $"DeckLink Error: '{chosenName}' rejected {VideoModeCatalog.Resolve(mode).ShortCode} (0x{hr:X8})";
+            AppLog.Warn("DeckLinkOutput", $"EnableVideoOutput failed on {chosenName} for {mode} (busy={chosenBusy}): 0x{hr:X8}");
             return false;
         }
 
@@ -477,6 +605,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         _reusableFrame = null;
         _frameWidth = 0;
         _frameHeight = 0;
+        _audioResampler.Reset();
 
         if (_activeOutput != null)
         {
@@ -493,9 +622,9 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         }
     }
 
-    private static List<(IDeckLink Device, string Name)> EnumeratePlaybackDevicesInternal()
+    private static List<(IDeckLink Device, string Name, bool IsBusy)> EnumeratePlaybackDevicesInternal()
     {
-        var result = new List<(IDeckLink, string)>();
+        var result = new List<(IDeckLink, string, bool)>();
         IDeckLinkIterator? iterator = null;
         try
         {
@@ -507,18 +636,29 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
             while (iterator.Next(out var dev) == 0 && dev != null)
             {
                 bool supportsPlayback = true;
+                bool isInactive = false;
                 if (dev is IDeckLinkProfileAttributes attrs)
                 {
                     if (attrs.GetInt(BmdDeckLinkVideoIoSupport, out long ioSupport) == 0)
                     {
                         supportsPlayback = (ioSupport & BmdDeviceSupportsPlayback) != 0;
                     }
+                    if (attrs.GetInt(BmdDeckLinkDuplex, out long duplex) == 0)
+                    {
+                        isInactive = duplex == BmdDuplexInactive;
+                    }
                 }
 
-                if (!supportsPlayback)
+                if (!supportsPlayback || isInactive)
                 {
                     ReleaseCom(dev);
                     continue;
+                }
+
+                bool isBusy = false;
+                if (dev is IDeckLinkStatus status && status.GetInt(BmdDeckLinkStatusBusy, out long busyVal) == 0)
+                {
+                    isBusy = busyVal != 0;
                 }
 
                 string name = "Blackmagic DeckLink";
@@ -531,7 +671,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 }
                 catch { }
 
-                result.Add((dev, name));
+                result.Add((dev, name, isBusy));
             }
         }
         catch (COMException)
@@ -582,10 +722,40 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         _ => 0x48703235                               // 'Hp25'
     };
 
-    private void UpdateStatus(string message)
+    private string SetStatusLocked(string message)
     {
         StatusMessage = message;
-        StatusChanged?.Invoke(this, message);
+        return message;
+    }
+
+    private static void RunOnMta(Action action)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA)
+        {
+            action();
+            return;
+        }
+
+        Exception? captured = null;
+        var thread = new Thread(() =>
+        {
+            try { action(); }
+            catch (Exception ex) { captured = ex; }
+        })
+        {
+            IsBackground = true
+        };
+        thread.SetApartmentState(ApartmentState.MTA);
+        thread.Start();
+        thread.Join();
+        if (captured != null) ExceptionDispatchInfo.Capture(captured).Throw();
+    }
+
+    private static T RunOnMta<T>(Func<T> func)
+    {
+        T result = default!;
+        RunOnMta(() => { result = func(); });
+        return result;
     }
 
     private static void ReleaseCom(object? comObj)
@@ -598,27 +768,40 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     public void Shutdown()
     {
-        lock (_lock)
+        RunOnMta(() =>
         {
-            DisableOutputLocked();
-            _isEnabled = false;
-            if (_pcm16Buffer != IntPtr.Zero)
+            lock (_lock)
             {
-                Marshal.FreeHGlobal(_pcm16Buffer);
-                _pcm16Buffer = IntPtr.Zero;
-                _pcm16CapacityBytes = 0;
+                DisableOutputLocked();
+                _isEnabled = false;
+                if (_pcm16Buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(_pcm16Buffer);
+                    _pcm16Buffer = IntPtr.Zero;
+                    _pcm16CapacityBytes = 0;
+                }
             }
-        }
+        });
     }
 
     public void Dispose()
     {
-        lock (_lock)
+        RunOnMta(() =>
         {
-            if (_disposed) return;
-            _disposed = true;
-            Shutdown();
-        }
+            lock (_lock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                DisableOutputLocked();
+                _isEnabled = false;
+                if (_pcm16Buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(_pcm16Buffer);
+                    _pcm16Buffer = IntPtr.Zero;
+                    _pcm16CapacityBytes = 0;
+                }
+            }
+        });
     }
 
     // COM interfaces matching DeckLinkAPI64.dll (Desktop Video 14.3+ / 15.1) TypeLib vtable order
@@ -650,6 +833,16 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         int GetFloat(uint cfgID, out double value);
         [PreserveSig]
         int GetString(uint cfgID, [MarshalAs(UnmanagedType.BStr)] out string? value);
+    }
+
+    [ComImport, Guid("5f558200-4028-49bc-beac-db3fa4a96e46"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDeckLinkStatus
+    {
+        [PreserveSig] int GetFlag(uint statusID, [MarshalAs(UnmanagedType.Bool)] out bool value);
+        [PreserveSig] int GetInt(uint statusID, out long value);
+        [PreserveSig] int GetFloat(uint statusID, out double value);
+        [PreserveSig] int GetString(uint statusID, [MarshalAs(UnmanagedType.BStr)] out string? value);
+        [PreserveSig] int GetBytes(uint statusID, IntPtr buffer, ref uint bufferSize);
     }
 
     [ComImport, Guid("6502091c-615f-4f51-baf6-45c4256dd5b0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

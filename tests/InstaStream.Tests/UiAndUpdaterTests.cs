@@ -263,9 +263,13 @@ public sealed class UiAndUpdaterTests : IDisposable
 
             vm.ToggleDeckLink();
             Assert.True(vm.IsDeckLinkEnabled);
+            Assert.True(vm.IsDeckLinkOutputChecked);
             Assert.True(savedEnabled);
             Assert.Equal(0, savedIdx);
             Assert.Contains("SDI+", vm.OutputModeLabel);
+
+            vm.IsDeckLinkOutputChecked = false;
+            Assert.False(vm.IsDeckLinkEnabled);
 
             vm.SelectDeckLinkDevice(1);
             Assert.Equal(1, vm.SelectedDeckLinkDeviceIndex);
@@ -279,39 +283,123 @@ public sealed class UiAndUpdaterTests : IDisposable
     }
 
     [Fact]
-    public void DeckLinkOutputService_RealOrHeadlessInitialization_DoesNotThrow()
+    public async Task DeckLinkViewModel_RefreshDevices_DoesNotBlockCaller_AndAppliesNewDeviceList()
+    {
+        using var playback = new FFmpegPlaybackEngine();
+        using var output = new SimulatedOutputDevice();
+        using var fakeDeckLink = new StubDeckLinkOutputService();
+        fakeDeckLink.Initialize(DeckLinkVideoMode.HD1080p25, 0);
+
+        var vm = new MainWindowViewModel(playback, output, deckLinkOutput: fakeDeckLink);
+        try
+        {
+            Assert.Equal(2, vm.DetectedDeckLinkDevices.Count);
+
+            fakeDeckLink.RefreshDelayMs = 250;
+            fakeDeckLink.QueueDevicesForNextRefresh("DeckLink A", "DeckLink B", "DeckLink C");
+
+            var refreshTask = vm.RefreshDeckLinkDevicesAsync();
+
+            // The call must return before the slow device enumeration has finished, and concurrent
+            // callers (Tools submenu + port submenu) must share the same in-flight refresh.
+            Assert.False(refreshTask.IsCompleted);
+            Assert.Same(refreshTask, vm.RefreshDeckLinkDevicesAsync());
+
+            await refreshTask;
+
+            Assert.Equal(1, fakeDeckLink.RefreshCallCount);
+            Assert.NotEqual(Environment.CurrentManagedThreadId, fakeDeckLink.RefreshThreadId);
+            Assert.Equal(3, vm.DetectedDeckLinkDevices.Count);
+            Assert.Equal("DeckLink C", vm.DetectedDeckLinkDevices[2]);
+            Assert.Contains("DeckLink A", vm.DeckLinkMenuHeader);
+        }
+        finally
+        {
+            vm.Cleanup();
+        }
+    }
+
+    [Fact]
+    public void DeckLinkOutputService_InitializedOnStaThread_WorksOnMtaWorkerThread()
     {
         using var dl = new DeckLinkOutputService();
-        dl.Initialize(DeckLinkVideoMode.HD1080p25, 0);
-        if (dl.IsAvailable)
+        bool available = false;
+        bool enabled = false;
+        Exception? staEx = null;
+
+        var staThread = new Thread(() =>
         {
-            Assert.NotEmpty(dl.DetectedDevices);
-            Assert.True(dl.SetEnabled(true), dl.StatusMessage);
-            using var frame = VideoFrame.AllocateBgra32(1920, 1080, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
-            dl.SendVideoFrame(frame, 25.0, false);
-            using var audio = AudioFrame.AllocateFloat32(48000, 2, 1920, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
-            dl.SendAudioFrame(audio, 1.0f);
-            Assert.True(dl.SetEnabled(false));
-        }
-        else
+            try
+            {
+                available = dl.Initialize(DeckLinkVideoMode.HD1080p25, 0);
+                if (available)
+                {
+                    enabled = dl.SetEnabled(true);
+                }
+            }
+            catch (Exception ex)
+            {
+                staEx = ex;
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+
+        Assert.Null(staEx);
+        if (!available)
         {
             Assert.False(dl.IsEnabled);
+            return;
         }
+
+        Assert.NotEmpty(dl.DetectedDevices);
+        Assert.True(enabled, dl.StatusMessage);
+
+        // Now send video + 44.1kHz audio from an MTA thread (same pattern as PlaybackLoop)
+        using var frame = VideoFrame.AllocateBgra32(1920, 1080, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
+        dl.SendVideoFrame(frame, 25.0, false);
+        using var audio44k = AudioFrame.AllocateFloat32(44100, 2, 1764, TimeSpan.Zero, TimeSpan.FromMilliseconds(40));
+        dl.SendAudioFrame(audio44k, 1.0f);
+
+        Assert.True(dl.SetEnabled(false));
     }
 
     private sealed class StubDeckLinkOutputService : IDeckLinkOutputService
     {
-        private readonly string[] _devices = { "Blackmagic DeckLink 8K Pro (1)", "Blackmagic DeckLink 8K Pro (2)" };
+        private string[] _devices = { "Blackmagic DeckLink 8K Pro (1)", "Blackmagic DeckLink 8K Pro (2)" };
+        private bool[] _busy = { false, true };
+        private string[]? _pendingDevices;
         public bool IsAvailable { get; private set; }
         public bool IsEnabled { get; private set; }
         public string ActiveDeviceName { get; private set; } = "No DeckLink";
         public System.Collections.Generic.IReadOnlyList<string> DetectedDevices => _devices;
+        public System.Collections.Generic.IReadOnlyList<bool> DetectedDeviceBusyStates => _busy;
         public int SelectedDeviceIndex { get; private set; }
+        public int RefreshDelayMs { get; set; }
+        public int RefreshCallCount { get; private set; }
+        public int RefreshThreadId { get; private set; }
         public DeckLinkVideoMode CurrentVideoMode { get; private set; } = DeckLinkVideoMode.HD1080p25;
         public string StatusMessage { get; private set; } = "DeckLink: Ready";
         public event EventHandler<string>? StatusChanged;
 
-        public System.Collections.Generic.IReadOnlyList<string> RefreshDevices() => _devices;
+        public void QueueDevicesForNextRefresh(params string[] devices) => _pendingDevices = devices;
+
+        public System.Collections.Generic.IReadOnlyList<string> RefreshDevices()
+        {
+            RefreshCallCount++;
+            RefreshThreadId = Environment.CurrentManagedThreadId;
+            if (RefreshDelayMs > 0) Thread.Sleep(RefreshDelayMs);
+            if (_pendingDevices != null)
+            {
+                _devices = _pendingDevices;
+                _busy = new bool[_devices.Length];
+                _pendingDevices = null;
+                if (_devices.Length > 0)
+                    ActiveDeviceName = _devices[Math.Clamp(SelectedDeviceIndex, 0, _devices.Length - 1)];
+            }
+            return _devices;
+        }
 
         public bool Initialize(DeckLinkVideoMode mode = DeckLinkVideoMode.HD1080p25, int deviceIndex = 0)
         {

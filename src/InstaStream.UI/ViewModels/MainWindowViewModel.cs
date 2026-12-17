@@ -69,6 +69,7 @@ public partial class MainWindowViewModel : ObservableObject
     private EventHandler<WriteableBitmap?>? _onPreviewBitmapChanged;
     private EventHandler<string>? _onNdiStatusChanged;
     private EventHandler<string>? _onDeckLinkStatusChanged;
+    private Task? _deckLinkRefreshTask;
     private EventHandler<PlayLogEntry>? _onPlayLogRecorded;
     private EventHandler<ScheduleEntry>? _onScheduleTriggered;
     private EventHandler<string>? _onConflictDetected;
@@ -1224,6 +1225,9 @@ public partial class MainWindowViewModel : ObservableObject
             DeckLinkMenuHeader = "Send via DeckLink (Not Detected)";
         }
 
+        OnPropertyChanged(nameof(IsDeckLinkOutputChecked));
+        OnPropertyChanged(nameof(DetectedDeckLinkBusyStates));
+
         var spec = VideoModeCatalog.Resolve(SelectedOutputVideoMode);
         OutputVideoFormatHud = spec.ShortCode;
         var activeOutputs = string.Empty;
@@ -1258,16 +1262,57 @@ public partial class MainWindowViewModel : ObservableObject
         StatusText = _ndiOutput.StatusMessage;
     }
 
-    public void ToggleDeckLink()
+    public bool IsDeckLinkOutputChecked
+    {
+        get => IsDeckLinkEnabled;
+        set => SetDeckLinkEnabled(value);
+    }
+
+    public IReadOnlyList<bool> DetectedDeckLinkBusyStates =>
+        _deckLinkOutput?.DetectedDeviceBusyStates ?? Array.Empty<bool>();
+
+    /// <summary>
+    /// Queries DeckLink devices away from the UI thread so opening the Tools menu never blocks on COM
+    /// enumeration. Callers may await this to rebuild menus once the results have been applied.
+    /// </summary>
+    public Task RefreshDeckLinkDevicesAsync()
+    {
+        var output = _deckLinkOutput;
+        if (output == null) return Task.CompletedTask;
+
+        // Coalesce overlapping calls (e.g. the Tools submenu and the DeckLink port submenu both open).
+        if (_deckLinkRefreshTask is { IsCompleted: false }) return _deckLinkRefreshTask;
+
+        _deckLinkRefreshTask = RefreshDeckLinkDevicesCoreAsync(output);
+        return _deckLinkRefreshTask;
+    }
+
+    private async Task RefreshDeckLinkDevicesCoreAsync(IDeckLinkOutputService output)
+    {
+        try
+        {
+            await Task.Run(output.RefreshDevices).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("DeckLinkOutput", "DeckLink device refresh failed.", ex);
+        }
+
+        await RunOnUiAsync(RefreshOutputStatuses).ConfigureAwait(false);
+    }
+
+    public void ToggleDeckLink() => SetDeckLinkEnabled(!IsDeckLinkEnabled);
+
+    public void SetDeckLinkEnabled(bool enabled)
     {
         if (_deckLinkOutput == null) return;
-        if (!_deckLinkOutput.IsAvailable && !_deckLinkOutput.Initialize(SelectedOutputVideoMode, SelectedDeckLinkDeviceIndex))
+        if (enabled && !_deckLinkOutput.IsAvailable && !_deckLinkOutput.Initialize(SelectedOutputVideoMode, SelectedDeckLinkDeviceIndex))
         {
             RefreshOutputStatuses();
             StatusText = _deckLinkOutput.StatusMessage;
             return;
         }
-        _deckLinkOutput.SetEnabled(!_deckLinkOutput.IsEnabled);
+        _deckLinkOutput.SetEnabled(enabled);
         DeckLinkPreferencesChanged?.Invoke(_deckLinkOutput.IsEnabled, _deckLinkOutput.SelectedDeviceIndex);
         RefreshOutputStatuses();
         StatusText = _deckLinkOutput.StatusMessage;
