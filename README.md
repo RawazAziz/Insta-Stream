@@ -41,6 +41,7 @@
   - Live webcam and capture cards (`cam://`)
   - Network streams (`rtmp://`, `rtmps://`, `srt://`, `rtsp://`, `http(s)://`, `udp://`, `tcp://`, `mms://`) via FFmpeg
   - Live NDI sources (`ndi://`) and LAN NDI output via NewTek/Vizrt NDI Runtime
+- **Blackmagic DeckLink SDI/HDMI Output:** Native playback to DeckLink hardware through the Desktop Video driver — automatic free-port selection, `Tools → Send via DeckLink` on/off, a `DeckLink Output Port` picker with in-use indicators, and SD/HD/1080i/1080p/4K UHD modes with embedded 48 kHz stereo audio.
 - **Real-Time Character Generator (CG):** SkiaSharp overlay engine supporting layered graphics, news tickers, `.srt` subtitles, and QuickTime RGBA `.mov` overlays.
 - **Broadcast Scheduling & Automation:** Time-triggered schedule entries, recurring day rules, ad-break markers, watch-folder auto-ingest, CSV/PDF play logs, and crash recovery checkpoints.
 - **Embedded Web Remote:** Local ASP.NET Core remote control host protected by an `X-Api-Key` header.
@@ -53,7 +54,7 @@
 └── src/
     ├── InstaStream.Core/    # Domain models, interfaces, schedule helpers, DPAPI protection
     ├── InstaStream.Data/    # EF Core 8 SQLite DbContext, migrations, XML rundown serializer
-    ├── InstaStream.Engine/  # Playback engine, decoders, SkiaSharp CG, NDI/NAudio output, scheduler
+    ├── InstaStream.Engine/  # Playback engine, decoders, SkiaSharp CG, NDI/DeckLink/NAudio output, scheduler
     ├── InstaStream.Web/     # ASP.NET Core remote control host & endpoints
     └── InstaStream.UI/      # WPF broadcast studio application (.NET 8)
 ```
@@ -65,6 +66,7 @@
 - **Optional Runtime Tools:**
   - `ffmpeg.exe` on `PATH` (or alongside the app executable) for network stream decoding and RGBA `.mov` CG overlays
   - *(Optional if NDI DLL is not bundled)* [NDI Tools / Runtime](https://ndi.video/tools/) for LAN NDI input/output (`NDI®` is a registered trademark of Vizrt NDI AB — https://ndi.video)
+  - [Blackmagic Desktop Video](https://www.blackmagicdesign.com/support/family/desktop-video) driver for DeckLink SDI/HDMI output
   - [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only required to compile the Windows installer)
 
 ## Build & Run
