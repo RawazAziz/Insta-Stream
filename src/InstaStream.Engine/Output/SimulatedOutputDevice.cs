@@ -49,7 +49,10 @@ public class SimulatedOutputDevice : IOutputDevice
     private int _latestHeight;
     private int _latestStride;
     private int _uiRenderScheduled;
+    private long _lastUiRenderTicks;
     private volatile bool _disposed;
+
+    public bool IsFullscreenActive { get; set; }
 
     public int CurrentWidth => _width;
     public int CurrentHeight => _height;
@@ -212,9 +215,18 @@ public class SimulatedOutputDevice : IOutputDevice
             {
                 RenderLatestToPreviewBitmap();
             }
-            else if (Interlocked.Exchange(ref _uiRenderScheduled, 1) == 0)
+            else
             {
-                dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(RenderLatestToPreviewBitmap));
+                // Cap tiny monitor preview uploads to ~30fps when fullscreen monitor is closed
+                long nowTicks = Environment.TickCount64;
+                if (IsFullscreenActive || (nowTicks - Interlocked.Read(ref _lastUiRenderTicks)) >= 32)
+                {
+                    if (Interlocked.Exchange(ref _uiRenderScheduled, 1) == 0)
+                    {
+                        Interlocked.Exchange(ref _lastUiRenderTicks, nowTicks);
+                        dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(RenderLatestToPreviewBitmap));
+                    }
+                }
             }
         }
 

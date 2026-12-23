@@ -83,6 +83,13 @@ public partial class MainWindowViewModel : ObservableObject
     private DateTime _lastPositionUiUtc = DateTime.MinValue;
     private DateTime _lastAudioLevelUiUtc = DateTime.MinValue;
     private int _lastDisplayedSecond = -1;
+    private int _lastHudSecond = -1;
+    private double _lastAudioPeakDb = double.NaN;
+    private int _positionUiScheduled;
+    private int _audioLevelUiScheduled;
+    private PositionChangedArgs? _pendingPositionArgs;
+    private AudioLevelArgs? _pendingAudioLevelArgs;
+    private readonly System.Diagnostics.Process _currentProcess = System.Diagnostics.Process.GetCurrentProcess();
     private TimeSpan _cachedPlaylistTotalDuration = TimeSpan.Zero;
     private TimeSpan _cachedElapsedBeforeActive = TimeSpan.Zero;
     private int _cachedActiveSlotIndex = -1;
@@ -501,7 +508,7 @@ public partial class MainWindowViewModel : ObservableObject
 
         if (_dispatcher != null)
         {
-            _wallClockTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Normal, (_, _) => UpdateWallClockAndCountdown(), _dispatcher);
+            _wallClockTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background, (_, _) => UpdateWallClockAndCountdown(), _dispatcher);
             _wallClockTimer.Start();
         }
 
@@ -568,69 +575,26 @@ public partial class MainWindowViewModel : ObservableObject
         {
             var nowUtc = DateTime.UtcNow;
             int wholeSec = (int)Math.Max(0, e.Position.TotalSeconds);
+            bool secChanged = wholeSec != _lastDisplayedSecond;
             if (_dispatcher != null && PlaybackState == PlaybackState.Playing &&
-                wholeSec == _lastDisplayedSecond &&
-                (nowUtc - _lastPositionUiUtc) < TimeSpan.FromMilliseconds(85))
+                !secChanged &&
+                (nowUtc - _lastPositionUiUtc) < TimeSpan.FromMilliseconds(200))
             {
                 return;
             }
             _lastDisplayedSecond = wholeSec;
             _lastPositionUiUtc = nowUtc;
+            Volatile.Write(ref _pendingPositionArgs, e);
 
-            RunOnUi(() =>
+            if (_dispatcher == null || _dispatcher.CheckAccess())
             {
-                Position = e.Position;
-                if (!e.Clip.HasValidOutPoint &&
-                    !IsLiveOrStreamUri(e.Clip.FilePath) &&
-                    e.Position.TotalSeconds > DurationSeconds)
-                {
-                    DurationSeconds = Math.Max(DurationSeconds, e.Position.TotalSeconds);
-                }
-                if (!IsUserSeeking)
-                {
-                    PositionSeconds = Math.Clamp(e.Position.TotalSeconds, 0.0, Math.Max(0.1, DurationSeconds));
-                }
-                PositionDisplay = e.Position.ToString(@"hh\:mm\:ss");
-
-                var endBound = Duration > TimeSpan.Zero ? Duration : e.Clip.Duration;
-                if (endBound < TimeSpan.Zero) endBound = TimeSpan.Zero;
-                if (endBound <= TimeSpan.Zero && IsLiveOrStreamUri(e.Clip.FilePath))
-                {
-                    RemainingDisplay = "LIVE";
-                }
-                else
-                {
-                    var elapsedWithinClip = e.Position - e.Clip.InPoint;
-                    if (elapsedWithinClip < TimeSpan.Zero) elapsedWithinClip = TimeSpan.Zero;
-                    var rem = endBound - elapsedWithinClip;
-                    if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
-                    RemainingDisplay = "-" + rem.ToString(@"hh\:mm\:ss");
-                }
-
-                UpdatePlayoutStatusHud(recomputeSummary: false);
-
-                var uiNow = DateTime.UtcNow;
-                if (!_hasAnchoredClipEnd || NeedsActiveEndReanchor())
-                {
-                    _lastPredictedTimeRefreshUtc = uiNow;
-                    UpdatePredictedAirTimes();
-                }
-
-                if (_crashRecovery != null &&
-                    PlaybackState == PlaybackState.Playing &&
-                    (uiNow - _lastCheckpointUtc) >= TimeSpan.FromSeconds(2))
-                {
-                    _lastCheckpointUtc = uiNow;
-                    var activeIdx = FindActivePlaylistIndex();
-                    if (activeIdx >= 0)
-                    {
-                        var plName = CurrentPlaylistName;
-                        var clipPath = e.Clip.FilePath;
-                        var pos = e.Position;
-                        _ = Task.Run(() => _crashRecovery.SaveCheckpoint(plName, activeIdx, clipPath, pos, wasPlaying: true));
-                    }
-                }
-            });
+                ApplyPendingPositionOnUi();
+            }
+            else if (Interlocked.Exchange(ref _positionUiScheduled, 1) == 0 &&
+                     !_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+            {
+                _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ApplyPendingPositionOnUi));
+            }
         };
         _playbackEngine.PositionChanged += _onPositionChanged;
 
@@ -650,19 +614,22 @@ public partial class MainWindowViewModel : ObservableObject
                 var nowUtc = DateTime.UtcNow;
                 bool isSilent = levels.LeftDb <= -59.5 && levels.RightDb <= -59.5;
                 if (_dispatcher != null && !isSilent &&
-                    (nowUtc - _lastAudioLevelUiUtc) < TimeSpan.FromMilliseconds(45))
+                    (nowUtc - _lastAudioLevelUiUtc) < TimeSpan.FromMilliseconds(65))
                 {
                     return;
                 }
                 _lastAudioLevelUiUtc = nowUtc;
+                Volatile.Write(ref _pendingAudioLevelArgs, levels);
 
-                RunOnUi(() =>
+                if (_dispatcher == null || _dispatcher.CheckAccess())
                 {
-                    LeftAudioLevel = levels.LeftNormalized;
-                    RightAudioLevel = levels.RightNormalized;
-                    double peakDb = Math.Max(levels.LeftDb, levels.RightDb);
-                    AudioPeakDbDisplay = peakDb <= -59.5 ? "-∞ dB" : $"{peakDb:F1} dB";
-                });
+                    ApplyPendingAudioLevelOnUi();
+                }
+                else if (Interlocked.Exchange(ref _audioLevelUiScheduled, 1) == 0 &&
+                         !_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+                {
+                    _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ApplyPendingAudioLevelOnUi));
+                }
             };
             concreteEngine.AudioLevelChanged += _onAudioLevelChanged;
             concreteEngine.AutoFillHandler = TryTriggerFillerAutoFillAsync;
@@ -786,6 +753,8 @@ public partial class MainWindowViewModel : ObservableObject
             UpdatePlayoutStatusHud();
         }
         UpdatePlaceholder();
+        _lastHudSecond = -1;
+        _lastAudioPeakDb = double.NaN;
 
         var mediaInfo = item.Width > 0 && item.Height > 0
             ? $"{item.Width}x{item.Height} @ {item.FrameRate:F0}fps"
@@ -1078,6 +1047,10 @@ public partial class MainWindowViewModel : ObservableObject
 
     partial void OnIsFullscreenOutputActiveChanged(bool value)
     {
+        if (_outputDevice != null)
+        {
+            _outputDevice.IsFullscreenActive = value;
+        }
         FullscreenOutputRequested?.Invoke(value, SelectedOutputScreenIndex);
         StatusText = value
             ? $"Fullscreen Program Output active on Display {SelectedOutputScreenIndex + 1}."
@@ -1413,17 +1386,108 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    private void ApplyPendingPositionOnUi()
+    {
+        Interlocked.Exchange(ref _positionUiScheduled, 0);
+        var e = Interlocked.Exchange(ref _pendingPositionArgs, null);
+        if (e == null) return;
+
+        Position = e.Position;
+        if (!e.Clip.HasValidOutPoint &&
+            !IsLiveOrStreamUri(e.Clip.FilePath) &&
+            e.Position.TotalSeconds > DurationSeconds)
+        {
+            DurationSeconds = Math.Max(DurationSeconds, e.Position.TotalSeconds);
+        }
+        if (!IsUserSeeking)
+        {
+            PositionSeconds = Math.Clamp(e.Position.TotalSeconds, 0.0, Math.Max(0.1, DurationSeconds));
+        }
+
+        int wholeSec = (int)Math.Max(0, e.Position.TotalSeconds);
+        bool formatText = wholeSec != _lastHudSecond || PlaybackState != PlaybackState.Playing;
+        if (formatText)
+        {
+            _lastHudSecond = wholeSec;
+            PositionDisplay = e.Position.ToString(@"hh\:mm\:ss");
+
+            var endBound = Duration > TimeSpan.Zero ? Duration : e.Clip.Duration;
+            if (endBound < TimeSpan.Zero) endBound = TimeSpan.Zero;
+            if (endBound <= TimeSpan.Zero && IsLiveOrStreamUri(e.Clip.FilePath))
+            {
+                RemainingDisplay = "LIVE";
+            }
+            else
+            {
+                var elapsedWithinClip = e.Position - e.Clip.InPoint;
+                if (elapsedWithinClip < TimeSpan.Zero) elapsedWithinClip = TimeSpan.Zero;
+                var rem = endBound - elapsedWithinClip;
+                if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
+                RemainingDisplay = "-" + rem.ToString(@"hh\:mm\:ss");
+            }
+        }
+
+        UpdatePlayoutStatusHud(recomputeSummary: false, formatText: formatText);
+
+        var uiNow = DateTime.UtcNow;
+        if (!_hasAnchoredClipEnd ||
+            ((uiNow - _lastPredictedTimeRefreshUtc) >= TimeSpan.FromSeconds(3) && NeedsActiveEndReanchor()))
+        {
+            _lastPredictedTimeRefreshUtc = uiNow;
+            UpdatePredictedAirTimes();
+        }
+
+        if (_crashRecovery != null &&
+            PlaybackState == PlaybackState.Playing &&
+            (uiNow - _lastCheckpointUtc) >= TimeSpan.FromSeconds(2))
+        {
+            _lastCheckpointUtc = uiNow;
+            var activeIdx = FindActivePlaylistIndex();
+            if (activeIdx >= 0)
+            {
+                var plName = CurrentPlaylistName;
+                var clipPath = e.Clip.FilePath;
+                var pos = e.Position;
+                _ = Task.Run(() => _crashRecovery.SaveCheckpoint(plName, activeIdx, clipPath, pos, wasPlaying: true));
+            }
+        }
+    }
+
+    private void ApplyPendingAudioLevelOnUi()
+    {
+        Interlocked.Exchange(ref _audioLevelUiScheduled, 0);
+        var levels = Interlocked.Exchange(ref _pendingAudioLevelArgs, null);
+        if (levels == null) return;
+
+        LeftAudioLevel = levels.LeftNormalized;
+        RightAudioLevel = levels.RightNormalized;
+        double peakDb = Math.Max(levels.LeftDb, levels.RightDb);
+        if (peakDb <= -59.5)
+        {
+            if (!double.IsNegativeInfinity(_lastAudioPeakDb))
+            {
+                _lastAudioPeakDb = double.NegativeInfinity;
+                AudioPeakDbDisplay = "-∞ dB";
+            }
+        }
+        else if (double.IsNaN(_lastAudioPeakDb) || double.IsNegativeInfinity(_lastAudioPeakDb) || Math.Abs(peakDb - _lastAudioPeakDb) >= 0.2)
+        {
+            _lastAudioPeakDb = peakDb;
+            AudioPeakDbDisplay = $"{peakDb:F1} dB";
+        }
+    }
+
     private void SampleCpuUsage()
     {
         try
         {
             var nowUtc = DateTime.UtcNow;
-            using var currentProc = System.Diagnostics.Process.GetCurrentProcess();
-            var totalProc = currentProc.TotalProcessorTime;
+            _currentProcess.Refresh();
+            var totalProc = _currentProcess.TotalProcessorTime;
             if (_lastCpuSampleUtc != DateTime.MinValue)
             {
                 var wallMs = (nowUtc - _lastCpuSampleUtc).TotalMilliseconds;
-                if (wallMs >= 800)
+                if (wallMs >= 1000)
                 {
                     var cpuMs = (totalProc - _lastCpuProcessorTime).TotalMilliseconds;
                     double pct = (cpuMs / (wallMs * Math.Max(1, Environment.ProcessorCount))) * 100.0;
@@ -1532,7 +1596,7 @@ public partial class MainWindowViewModel : ObservableObject
         UpdatePlayoutStatusHud();
     }
 
-    private void UpdatePlayoutStatusHud(bool recomputeSummary = true)
+    private void UpdatePlayoutStatusHud(bool recomputeSummary = true, bool formatText = true)
     {
         int totalCount = PlaylistItems.Count;
 
@@ -1600,17 +1664,23 @@ public partial class MainWindowViewModel : ObservableObject
                 ? Math.Clamp(elapsedInClip.TotalSeconds / effClipDur.TotalSeconds, 0.0, 1.0)
                 : 0.0;
 
-            string slotText = activeIdx >= 0 ? $"{activeIdx + 1}/{totalCount}" : $"--/{totalCount}";
-            PlayingHudTitle = $"Playing: {CurrentItem.Name}";
-            PlayingHudCounterAndTime = effClipDur <= TimeSpan.Zero && IsLiveOrStreamUri(CurrentItem.FilePath)
-                ? $"({slotText}) {FormatHudDuration(elapsedInClip)} / LIVE"
-                : $"({slotText}) {FormatHudDuration(elapsedInClip)} / {FormatHudDuration(remInClip)}";
+            if (formatText || recomputeSummary)
+            {
+                string slotText = activeIdx >= 0 ? $"{activeIdx + 1}/{totalCount}" : $"--/{totalCount}";
+                PlayingHudTitle = $"Playing: {CurrentItem.Name}";
+                PlayingHudCounterAndTime = effClipDur <= TimeSpan.Zero && IsLiveOrStreamUri(CurrentItem.FilePath)
+                    ? $"({slotText}) {FormatHudDuration(elapsedInClip)} / LIVE"
+                    : $"({slotText}) {FormatHudDuration(elapsedInClip)} / {FormatHudDuration(remInClip)}";
+            }
         }
         else
         {
             ClipProgressRatio = 0.0;
-            PlayingHudTitle = "Standby: Ready for Playout";
-            PlayingHudCounterAndTime = $"(--/{totalCount}) 00:00:00 / 00:00:00";
+            if (formatText || recomputeSummary)
+            {
+                PlayingHudTitle = "Standby: Ready for Playout";
+                PlayingHudCounterAndTime = $"(--/{totalCount}) 00:00:00 / 00:00:00";
+            }
         }
 
         var elapsedPlaylist = elapsedBeforeActive + elapsedInClip;
@@ -1620,17 +1690,21 @@ public partial class MainWindowViewModel : ObservableObject
         PlaylistProgressRatio = totalDuration > TimeSpan.Zero
             ? Math.Clamp(elapsedPlaylist.TotalSeconds / totalDuration.TotalSeconds, 0.0, 1.0)
             : 0.0;
-        PlaylistHudText = $"Playlist: {FormatHudDuration(totalDuration)} / {FormatHudDuration(remainingPlaylist)}";
-        PlaylistElapsedTotalBadge = $"{FormatHudDuration(elapsedPlaylist)} / {FormatHudDuration(totalDuration)}";
 
-        if (totalCount > 0 && _computedPlaylistEndLocal == null)
+        if (formatText || recomputeSummary)
         {
-            UpdatePredictedAirTimes();
+            PlaylistHudText = $"Playlist: {FormatHudDuration(totalDuration)} / {FormatHudDuration(remainingPlaylist)}";
+            PlaylistElapsedTotalBadge = $"{FormatHudDuration(elapsedPlaylist)} / {FormatHudDuration(totalDuration)}";
+
+            if (totalCount > 0 && _computedPlaylistEndLocal == null)
+            {
+                UpdatePredictedAirTimes();
+            }
+            DateTime playlistEndLocal = _computedPlaylistEndLocal ?? (TruncateToWholeSecond(DateTime.Now) + remainingPlaylist);
+            PlaylistEndTimeHudText = totalCount > 0
+                ? $"Playlist End Time: {playlistEndLocal:HH:mm:ss}"
+                : "Playlist End Time: --:--:--";
         }
-        DateTime playlistEndLocal = _computedPlaylistEndLocal ?? (TruncateToWholeSecond(DateTime.Now) + remainingPlaylist);
-        PlaylistEndTimeHudText = totalCount > 0
-            ? $"Playlist End Time: {playlistEndLocal:HH:mm:ss}"
-            : "Playlist End Time: --:--:--";
     }
 
     private static string FormatHudDuration(TimeSpan ts)
@@ -4393,6 +4467,7 @@ public partial class MainWindowViewModel : ObservableObject
         _pvwDecoder?.Dispose();
         _pvwDecoder = null;
         _tickerFeed.StopPolling();
+        _currentProcess.Dispose();
     }
 
     private void RefreshPlaylistLists(IEnumerable<string> names)

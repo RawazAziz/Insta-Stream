@@ -269,10 +269,15 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                 {
                     try
                     {
-                        if (MFCreateAttributes(out attributes, 1) == 0 && attributes != null)
+                        if (MFCreateAttributes(out attributes, 2) == 0 && attributes != null)
                         {
                             var guidVideoProc = MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING;
                             attributes.SetUINT32(ref guidVideoProc, 1);
+                            if (!isCamera)
+                            {
+                                var guidHw = MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS;
+                                attributes.SetUINT32(ref guidHw, 1);
+                            }
                         }
 
                         if (isCamera)
@@ -302,7 +307,17 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                             int hr = MFCreateSourceReaderFromURL(filePath, attributes, out reader);
                             if (hr != 0 || reader == null)
                             {
-                                throw new MediaDecodeException($"Failed to open media reader for '{filePath}' (HRESULT: 0x{hr:X8})", filePath);
+                                // Fallback to software MFTs if hardware transforms failed to initialize
+                                if (attributes != null)
+                                {
+                                    var guidHw = MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS;
+                                    attributes.SetUINT32(ref guidHw, 0);
+                                    hr = MFCreateSourceReaderFromURL(filePath, attributes, out reader);
+                                }
+                                if (hr != 0 || reader == null)
+                                {
+                                    throw new MediaDecodeException($"Failed to open media reader for '{filePath}' (HRESULT: 0x{hr:X8})", filePath);
+                                }
                             }
                         }
                     }
@@ -312,7 +327,37 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                     }
 
                     // Configure video and audio output streams (supports video+audio, video-only, and audio-only files)
-                    var streamConfig = ConfigureOutputStreams(reader, filePath, PreferredAudioTrackIndex);
+                    StreamConfigResult streamConfig;
+                    try
+                    {
+                        streamConfig = ConfigureOutputStreams(reader, filePath, PreferredAudioTrackIndex);
+                    }
+                    catch when (!isCamera)
+                    {
+                        // Retry once with software transforms in case a hardware decoder rejected RGB32 output
+                        Marshal.ReleaseComObject(reader);
+                        reader = null;
+                        if (MFCreateAttributes(out var swAttrs, 1) == 0 && swAttrs != null)
+                        {
+                            try
+                            {
+                                var guidVideoProc = MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING;
+                                swAttrs.SetUINT32(ref guidVideoProc, 1);
+                                int swHr = MFCreateSourceReaderFromURL(filePath, swAttrs, out reader);
+                                if (swHr != 0 || reader == null)
+                                    throw new MediaDecodeException($"Failed to open media reader for '{filePath}' (HRESULT: 0x{swHr:X8})", filePath);
+                            }
+                            finally
+                            {
+                                Marshal.ReleaseComObject(swAttrs);
+                            }
+                        }
+                        else
+                        {
+                            throw;
+                        }
+                        streamConfig = ConfigureOutputStreams(reader, filePath, PreferredAudioTrackIndex);
+                    }
 
                     _isLiveSource = isCamera || isNetworkUrl;
                     _baseTimestampHns = long.MinValue;
@@ -496,7 +541,8 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                                     sampleFrames,
                                     timestamp,
                                     duration,
-                                    _audioFrameNumber);
+                                    _audioFrameNumber,
+                                    clearBuffer: false);
 
                                 try
                                 {
@@ -1327,6 +1373,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
     private static readonly Guid MF_MT_AUDIO_BITS_PER_SAMPLE = new("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
     private static readonly Guid MF_PD_DURATION = new("6c990d33-bb8e-477a-8598-0d5d96fcd88a");
     private static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d5681d");
+    private static readonly Guid MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = new("a634a91c-822b-41b9-a494-4de4643612b0");
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     private static extern int MFStartup(uint version, uint dwFlags);

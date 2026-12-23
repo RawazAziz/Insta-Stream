@@ -284,6 +284,37 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
         Assert.True(hasDrawnPixel);
     }
 
+    [Fact]
+    public async Task SkiaCGOverlayEngine_InPlaceLogoBug_BlendsWithoutSkSurfaceAllocation()
+    {
+        string logoPath = Path.Combine(_tempDir, "logo.png");
+        using (var bmp = new SkiaSharp.SKBitmap(64, 64, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul))
+        {
+            bmp.Erase(new SkiaSharp.SKColor(255, 128, 0, 255));
+            using var img = SkiaSharp.SKImage.FromBitmap(bmp);
+            using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            await File.WriteAllBytesAsync(logoPath, data.ToArray());
+        }
+
+        using var cg = new SkiaCGOverlayEngine();
+        await cg.InitializeAsync(320, 180, 25.0);
+        cg.LogoImagePath = logoPath;
+        cg.LogoCorner = BugCorner.TopRight;
+        cg.LogoOpacity = 0.9;
+        cg.IsLogoEnabled = true;
+
+        using var frame = VideoFrame.AllocateBgra32(320, 180, TimeSpan.Zero, TimeSpan.FromMilliseconds(40), clearBuffer: true);
+        var result = cg.ComposeOrApplyInPlace(frame, AspectRatioMode.Letterbox, null, 1.0, TransitionType.Cut, out var allocated);
+
+        Assert.Null(allocated);
+        Assert.Same(frame, result);
+
+        int[] pixels = new int[320 * 180];
+        Marshal.Copy(frame.Data, pixels, 0, pixels.Length);
+        bool hasLogoPixel = pixels.Any(px => (px & 0x00FFFFFF) != 0);
+        Assert.True(hasLogoPixel);
+    }
+
     private sealed class StubVideoDecoderFactory : IMediaDecoderFactory
     {
         public IMediaDecoder CreateDecoder(string filePath) => new StubVideoDecoder();
@@ -322,6 +353,136 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
             return Task.FromResult(true);
         }
 
+        public void Close() { }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task FFmpegPlaybackEngine_SkipsVideoRenderWhenBehind_WhileStillPumpingAudioAndPoolingFrames()
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            using var af = AudioFrame.AllocateFloat32(48000, 2, 960, TimeSpan.Zero, TimeSpan.FromMilliseconds(20), clearBuffer: false);
+            Assert.NotEqual(IntPtr.Zero, af.Data);
+        }
+
+        var factory = new LaggingAvDecoderFactory();
+        var slowOut = new SlowOutputStub(delayMs: 55);
+        using var engine = new FFmpegPlaybackEngine(outputDevice: slowOut, decoderFactory: factory);
+
+        var playlist = new Playlist
+        {
+            Name = "Catchup",
+            AutoPlayNext = false,
+            Items =
+            {
+                new PlaylistItem
+                {
+                    Order = 0,
+                    MediaItem = new MediaItem
+                    {
+                        Id = Guid.NewGuid(),
+                        Name = "LagClip",
+                        FilePath = "lag.stub",
+                        MediaType = MediaType.Video,
+                        Duration = TimeSpan.FromMilliseconds(400),
+                        FrameRate = 25.0
+                    }
+                }
+            }
+        };
+
+        int audioFramesDelivered = 0;
+        engine.AudioFrameReady += (_, _) => Interlocked.Increment(ref audioFramesDelivered);
+
+        var completedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PlaylistCompleted += (_, _) => completedTcs.TrySetResult();
+
+        Assert.True(await engine.LoadPlaylistAsync(playlist));
+        Assert.True(await engine.PlayAsync());
+
+        await Task.WhenAny(completedTcs.Task, Task.Delay(3000));
+        await engine.StopAsync();
+
+        // All audio frames must still be pumped even when slow video output forces catch-up skips
+        Assert.Equal(20, audioFramesDelivered);
+        Assert.True(slowOut.FramesWritten < 10, $"Expected catch-up skips (<10 rendered frames), got {slowOut.FramesWritten}.");
+    }
+
+    private sealed class SlowOutputStub : IOutputDevice
+    {
+        private readonly int _delayMs;
+        public int FramesWritten { get; private set; }
+        public SlowOutputStub(int delayMs) => _delayMs = delayMs;
+        public string Name => "SlowStub";
+        public OutputMode Mode => OutputMode.Simulated;
+        public bool IsConnected => true;
+        public bool IsRunning { get; private set; }
+        public event EventHandler<string>? StatusChanged { add { } remove { } }
+        public event EventHandler<string>? ErrorOccurred { add { } remove { } }
+        public event EventHandler<int>? DroppedFrames { add { } remove { } }
+        public event EventHandler<int>? LateFrames { add { } remove { } }
+        public Task<bool> InitializeAsync(ChannelSettings settings) => Task.FromResult(true);
+        public Task StartAsync() { IsRunning = true; return Task.CompletedTask; }
+        public Task StopAsync() { IsRunning = false; return Task.CompletedTask; }
+        public async Task<bool> WriteFrameAsync(IFrame frame)
+        {
+            FramesWritten++;
+            await Task.Delay(_delayMs).ConfigureAwait(false);
+            return true;
+        }
+        public Task<bool> WriteAudioAsync(IAudioFrame audioFrame) => Task.FromResult(true);
+        public Task<OutputStatistics> GetStatisticsAsync() => Task.FromResult(new OutputStatistics(FramesWritten, 0, 0, 0, 0, 25, 0, 0));
+        public void ConfigureFillKey(bool enable, int fillIndex, int keyIndex) { }
+        public void Dispose() { }
+    }
+
+    private sealed class LaggingAvDecoderFactory : IMediaDecoderFactory
+    {
+        public IMediaDecoder CreateDecoder(string filePath) => new LaggingAvDecoder();
+    }
+
+    private sealed class LaggingAvDecoder : IMediaDecoder
+    {
+        private int _videoIdx;
+        private int _audioIdx;
+        private const int TotalVideoFrames = 10;
+        private const int TotalAudioFrames = 20;
+
+        public bool HasVideo => true;
+        public bool HasAudio => true;
+        public int AudioSampleRate => 48000;
+        public int AudioChannels => 2;
+        public TimeSpan Duration => TimeSpan.FromMilliseconds(400);
+        public TimeSpan Position => TimeSpan.FromMilliseconds(_videoIdx * 40);
+        public bool IsEndOfStream => _videoIdx >= TotalVideoFrames;
+
+        public bool CanHandle(string filePath) => true;
+        public Task<MediaMetadata> ReadMetadataAsync(string filePath) =>
+            Task.FromResult(new MediaMetadata(Duration, 160, 90, 25.0, "Stub", "PCM", 1024));
+        public Task<bool> OpenAsync(string filePath, CancellationToken cancellationToken = default)
+        {
+            _videoIdx = 0;
+            _audioIdx = 0;
+            return Task.FromResult(true);
+        }
+        public Task<IFrame?> ReadNextFrameAsync(CancellationToken cancellationToken = default)
+        {
+            if (_videoIdx >= TotalVideoFrames) return Task.FromResult<IFrame?>(null);
+            var ts = TimeSpan.FromMilliseconds(_videoIdx * 40);
+            _videoIdx++;
+            IFrame frame = VideoFrame.AllocateBgra32(160, 90, ts, TimeSpan.FromMilliseconds(40), _videoIdx, clearBuffer: false);
+            return Task.FromResult<IFrame?>(frame);
+        }
+        public Task<IAudioFrame?> ReadNextAudioFrameAsync(CancellationToken cancellationToken = default)
+        {
+            if (_audioIdx >= TotalAudioFrames) return Task.FromResult<IAudioFrame?>(null);
+            var ts = TimeSpan.FromMilliseconds(_audioIdx * 20);
+            _audioIdx++;
+            IAudioFrame af = AudioFrame.AllocateFloat32(48000, 2, 960, ts, TimeSpan.FromMilliseconds(20), _audioIdx, clearBuffer: false);
+            return Task.FromResult<IAudioFrame?>(af);
+        }
+        public Task<bool> SeekAsync(TimeSpan position, CancellationToken cancellationToken = default) => Task.FromResult(true);
         public void Close() { }
         public void Dispose() { }
     }

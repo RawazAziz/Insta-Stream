@@ -54,6 +54,8 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
     private const uint BmdBufferAccessWrite = 2;
 
     private readonly object _lock = new();
+    private readonly object _videoStageLock = new();
+    private readonly object _audioQueueLock = new();
     private readonly List<string> _detectedDevices = new();
     private readonly List<bool> _deviceBusyStates = new();
 
@@ -63,9 +65,27 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
     private int _frameWidth;
     private int _frameHeight;
     private readonly DeckLinkAudioResampler _audioResampler = new();
-    private IntPtr _pcm16Buffer = IntPtr.Zero;
-    private int _pcm16CapacityBytes;
 
+    // Non-blocking video staging (2-slot latest-frame-wins so V-sync never stalls PlaybackLoop)
+    private readonly IntPtr[] _videoStagePtrs = new IntPtr[2];
+    private readonly int[] _videoStageCaps = new int[2];
+    private int _videoWriteSlot;
+    private int _videoReadySlot = -1;
+    private int _videoSendingSlot = -1;
+    private int _videoStageW;
+    private int _videoStageH;
+    private bool _videoHasPending;
+    private readonly AutoResetEvent _videoSignal = new(false);
+    private Thread? _videoWorker;
+
+    // Non-blocking audio queue (dedicated MTA worker so WriteAudioSamplesSync never blocks video/UI)
+    private readonly Queue<(IntPtr Ptr, int ByteSize, int Frames)> _audioQueue = new();
+    private readonly Stack<IntPtr> _audioChunkPool = new();
+    private int _audioChunkPoolBytes;
+    private readonly AutoResetEvent _audioSignal = new(false);
+    private Thread? _audioWorker;
+
+    private volatile bool _workersRunning;
     private bool _isAvailable;
     private bool _isEnabled;
     private int _selectedDeviceIndex;
@@ -230,6 +250,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 var spec = VideoModeCatalog.Resolve(_currentMode);
                 pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
                 SendBlackFrameLocked(_currentMode);
+                StartWorkersLocked();
                 return true;
             }
         });
@@ -270,6 +291,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                     var spec = VideoModeCatalog.Resolve(_currentMode);
                     pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
                     SendBlackFrameLocked(_currentMode);
+                    StartWorkersLocked();
                 }
                 else
                 {
@@ -307,6 +329,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 var spec = VideoModeCatalog.Resolve(_currentMode);
                 pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
                 SendBlackFrameLocked(_currentMode);
+                StartWorkersLocked();
                 return true;
             }
         });
@@ -317,125 +340,322 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     public unsafe void SendVideoFrame(IFrame frame, double frameRate = 25.0, bool isInterlaced = false)
     {
-        if (frame == null || frame.Data == IntPtr.Zero || frame.Width <= 0 || frame.Height <= 0)
+        if (_disposed || !_isEnabled || !_workersRunning || frame == null || frame.Data == IntPtr.Zero || frame.Width <= 0 || frame.Height <= 0)
             return;
 
-        RunOnMta(() =>
+        var spec = VideoModeCatalog.Resolve(_currentMode);
+        int targetW = spec.Width;
+        int targetH = spec.Height;
+        int dstStride = targetW * 4;
+        int totalBytes = checked(dstStride * targetH);
+        int srcStride = frame.Stride > 0 ? frame.Stride : frame.Width * 4;
+
+        lock (_videoStageLock)
         {
-            lock (_lock)
+            if (_disposed || !_isEnabled || !_workersRunning)
+                return;
+
+            int slot = _videoWriteSlot;
+            if (slot == _videoSendingSlot || slot == _videoReadySlot)
             {
-                if (_disposed || !_isEnabled || _activeOutput == null)
-                    return;
+                slot = (_videoSendingSlot != 0 && _videoReadySlot != 0) ? 0 : 1;
+            }
 
-                try
+            if (_videoStagePtrs[slot] == IntPtr.Zero || _videoStageCaps[slot] < totalBytes)
+            {
+                if (_videoStagePtrs[slot] != IntPtr.Zero) Marshal.FreeHGlobal(_videoStagePtrs[slot]);
+                _videoStagePtrs[slot] = Marshal.AllocHGlobal(totalBytes);
+                _videoStageCaps[slot] = totalBytes;
+            }
+
+            IntPtr dstPtr = _videoStagePtrs[slot];
+            if (frame.Width == targetW && frame.Height == targetH && srcStride == dstStride)
+            {
+                Buffer.MemoryCopy((void*)frame.Data, (void*)dstPtr, totalBytes, totalBytes);
+            }
+            else
+            {
+                uint* pClear = (uint*)dstPtr;
+                int clearPixels = targetW * targetH;
+                for (int i = 0; i < clearPixels; i++) pClear[i] = 0xFF000000u;
+
+                int copyW = Math.Min(frame.Width, targetW);
+                int copyH = Math.Min(frame.Height, targetH);
+                int copyBytes = copyW * 4;
+                int dstOffsetX = (targetW - copyW) / 2;
+                int dstOffsetY = (targetH - copyH) / 2;
+
+                byte* pSrcBase = (byte*)frame.Data;
+                byte* pDstBase = (byte*)dstPtr;
+                for (int y = 0; y < copyH; y++)
                 {
-                    var spec = VideoModeCatalog.Resolve(_currentMode);
-                    if (!EnsureVideoFrameLocked(spec.Width, spec.Height))
-                        return;
-
-                    var buffer = _reusableFrame as IDeckLinkVideoBuffer;
-                    if (buffer == null) return;
-
-                    int hr = buffer.StartAccess(BmdBufferAccessWrite);
-                    if (hr != 0) return;
-
-                    try
-                    {
-                        hr = buffer.GetBytes(out IntPtr dstPtr);
-                        if (hr != 0 || dstPtr == IntPtr.Zero) return;
-
-                        int dstStride = _frameWidth * 4;
-                        int srcStride = frame.Stride > 0 ? frame.Stride : frame.Width * 4;
-
-                        if (frame.Width == _frameWidth && frame.Height == _frameHeight && srcStride == dstStride)
-                        {
-                            long totalBytes = (long)dstStride * _frameHeight;
-                            Buffer.MemoryCopy((void*)frame.Data, (void*)dstPtr, totalBytes, totalBytes);
-                        }
-                        else
-                        {
-                            uint* pClear = (uint*)dstPtr;
-                            int clearPixels = _frameWidth * _frameHeight;
-                            for (int i = 0; i < clearPixels; i++) pClear[i] = 0xFF000000u;
-
-                            int copyW = Math.Min(frame.Width, _frameWidth);
-                            int copyH = Math.Min(frame.Height, _frameHeight);
-                            int copyBytes = copyW * 4;
-                            int dstOffsetX = (_frameWidth - copyW) / 2;
-                            int dstOffsetY = (_frameHeight - copyH) / 2;
-
-                            byte* pSrcBase = (byte*)frame.Data;
-                            byte* pDstBase = (byte*)dstPtr;
-                            for (int y = 0; y < copyH; y++)
-                            {
-                                Buffer.MemoryCopy(
-                                    pSrcBase + (y * srcStride),
-                                    pDstBase + ((dstOffsetY + y) * dstStride) + (dstOffsetX * 4),
-                                    copyBytes,
-                                    copyBytes);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        buffer.EndAccess(BmdBufferAccessWrite);
-                    }
-
-                    int dispHr = _activeOutput.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
-                    if (dispHr < 0 && !_loggedSendFailure)
-                    {
-                        _loggedSendFailure = true;
-                        AppLog.Warn("DeckLinkOutput", $"DisplayVideoFrameSync failed on '{ActiveDeviceName}': 0x{dispHr:X8}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (!_loggedSendFailure)
-                    {
-                        _loggedSendFailure = true;
-                        AppLog.Warn("DeckLinkOutput", $"SendVideoFrame error on '{ActiveDeviceName}'.", ex);
-                    }
+                    Buffer.MemoryCopy(
+                        pSrcBase + (y * srcStride),
+                        pDstBase + ((dstOffsetY + y) * dstStride) + (dstOffsetX * 4),
+                        copyBytes,
+                        copyBytes);
                 }
             }
-        });
+
+            _videoReadySlot = slot;
+            _videoWriteSlot = 1 - slot;
+            _videoStageW = targetW;
+            _videoStageH = targetH;
+            _videoHasPending = true;
+        }
+
+        _videoSignal.Set();
     }
 
     public unsafe void SendAudioFrame(IAudioFrame frame, float gain = 1.0f)
     {
-        if (frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0 || frame.Channels <= 0)
+        if (_disposed || !_isEnabled || !_workersRunning || frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0 || frame.Channels <= 0)
             return;
 
-        RunOnMta(() =>
+        lock (_audioQueueLock)
         {
-            lock (_lock)
+            if (_disposed || !_isEnabled || !_workersRunning)
+                return;
+
+            try
             {
-                if (_disposed || !_isEnabled || _activeOutput == null)
+                int srcRate = frame.SampleRate > 0 ? frame.SampleRate : (int)BmdAudioSampleRate48kHz;
+                int neededBytes = DeckLinkAudioResampler.MaximumOutputBytes(frame.Samples, srcRate);
+
+                if (_audioChunkPoolBytes < neededBytes)
+                {
+                    while (_audioChunkPool.Count > 0) Marshal.FreeHGlobal(_audioChunkPool.Pop());
+                    _audioChunkPoolBytes = neededBytes;
+                }
+
+                IntPtr chunkPtr = _audioChunkPool.Count > 0
+                    ? _audioChunkPool.Pop()
+                    : Marshal.AllocHGlobal(_audioChunkPoolBytes);
+
+                int outFrames = _audioResampler.Process(
+                    frame,
+                    chunkPtr,
+                    _audioChunkPoolBytes,
+                    gain,
+                    EnableSoftLimiter);
+
+                if (outFrames <= 0)
+                {
+                    if (_audioChunkPool.Count < 32) _audioChunkPool.Push(chunkPtr);
+                    else Marshal.FreeHGlobal(chunkPtr);
                     return;
+                }
+
+                // Cap queued audio to avoid unbounded latency if DeckLink falls behind
+                while (_audioQueue.Count >= 24)
+                {
+                    var dropped = _audioQueue.Dequeue();
+                    if (_audioChunkPool.Count < 32) _audioChunkPool.Push(dropped.Ptr);
+                    else Marshal.FreeHGlobal(dropped.Ptr);
+                }
+
+                _audioQueue.Enqueue((chunkPtr, outFrames * 2 * sizeof(short), outFrames));
+            }
+            catch (Exception ex)
+            {
+                if (!_loggedSendFailure)
+                {
+                    _loggedSendFailure = true;
+                    AppLog.Warn("DeckLinkOutput", $"SendAudioFrame error on '{ActiveDeviceName}'.", ex);
+                }
+                return;
+            }
+        }
+
+        _audioSignal.Set();
+    }
+
+    public unsafe void SendBlackFrame(DeckLinkVideoMode? mode = null)
+    {
+        if (_disposed || !_isEnabled || !_workersRunning) return;
+
+        var spec = VideoModeCatalog.Resolve(mode ?? _currentMode);
+        int targetW = spec.Width;
+        int targetH = spec.Height;
+        int totalBytes = checked(targetW * targetH * 4);
+
+        lock (_videoStageLock)
+        {
+            if (_disposed || !_isEnabled || !_workersRunning) return;
+
+            int slot = _videoWriteSlot;
+            if (slot == _videoSendingSlot || slot == _videoReadySlot)
+            {
+                slot = (_videoSendingSlot != 0 && _videoReadySlot != 0) ? 0 : 1;
+            }
+
+            if (_videoStagePtrs[slot] == IntPtr.Zero || _videoStageCaps[slot] < totalBytes)
+            {
+                if (_videoStagePtrs[slot] != IntPtr.Zero) Marshal.FreeHGlobal(_videoStagePtrs[slot]);
+                _videoStagePtrs[slot] = Marshal.AllocHGlobal(totalBytes);
+                _videoStageCaps[slot] = totalBytes;
+            }
+
+            uint* pPixels = (uint*)_videoStagePtrs[slot];
+            int count = targetW * targetH;
+            for (int i = 0; i < count; i++) pPixels[i] = 0xFF000000u;
+
+            _videoReadySlot = slot;
+            _videoWriteSlot = 1 - slot;
+            _videoStageW = targetW;
+            _videoStageH = targetH;
+            _videoHasPending = true;
+        }
+
+        _videoSignal.Set();
+    }
+
+    private void StartWorkersLocked()
+    {
+        if (_workersRunning || _activeOutput == null || _disposed) return;
+        _workersRunning = true;
+
+        _videoWorker = new Thread(VideoWorkerLoop)
+        {
+            IsBackground = true,
+            Name = "DeckLink-Video"
+        };
+        _videoWorker.SetApartmentState(ApartmentState.MTA);
+        _videoWorker.Start();
+
+        _audioWorker = new Thread(AudioWorkerLoop)
+        {
+            IsBackground = true,
+            Name = "DeckLink-Audio"
+        };
+        _audioWorker.SetApartmentState(ApartmentState.MTA);
+        _audioWorker.Start();
+    }
+
+    private void StopWorkersLocked()
+    {
+        _workersRunning = false;
+        _videoSignal.Set();
+        _audioSignal.Set();
+
+        var vw = _videoWorker;
+        _videoWorker = null;
+        var aw = _audioWorker;
+        _audioWorker = null;
+
+        if (vw != null && vw != Thread.CurrentThread) vw.Join(1500);
+        if (aw != null && aw != Thread.CurrentThread) aw.Join(1500);
+
+        lock (_videoStageLock)
+        {
+            _videoHasPending = false;
+            _videoReadySlot = -1;
+            _videoSendingSlot = -1;
+        }
+        lock (_audioQueueLock)
+        {
+            while (_audioQueue.Count > 0)
+            {
+                var item = _audioQueue.Dequeue();
+                if (_audioChunkPool.Count < 32) _audioChunkPool.Push(item.Ptr);
+                else Marshal.FreeHGlobal(item.Ptr);
+            }
+        }
+    }
+
+    private unsafe void VideoWorkerLoop()
+    {
+        while (_workersRunning)
+        {
+            _videoSignal.WaitOne(100);
+            if (!_workersRunning) break;
+
+            int slot, w, h;
+            IntPtr srcPtr;
+            lock (_videoStageLock)
+            {
+                if (!_videoHasPending || _videoReadySlot < 0) continue;
+                slot = _videoReadySlot;
+                _videoSendingSlot = slot;
+                _videoHasPending = false;
+                w = _videoStageW;
+                h = _videoStageH;
+                srcPtr = _videoStagePtrs[slot];
+            }
+
+            try
+            {
+                var output = _activeOutput;
+                if (!_workersRunning || output == null || srcPtr == IntPtr.Zero) continue;
+                if (!EnsureVideoFrameLocked(w, h)) continue;
+
+                var buffer = _reusableFrame as IDeckLinkVideoBuffer;
+                if (buffer == null) continue;
+
+                if (buffer.StartAccess(BmdBufferAccessWrite) != 0) continue;
+                try
+                {
+                    if (buffer.GetBytes(out IntPtr dstPtr) == 0 && dstPtr != IntPtr.Zero)
+                    {
+                        long totalBytes = (long)w * h * 4;
+                        Buffer.MemoryCopy((void*)srcPtr, (void*)dstPtr, totalBytes, totalBytes);
+                    }
+                }
+                finally
+                {
+                    buffer.EndAccess(BmdBufferAccessWrite);
+                }
+
+                int dispHr = output.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
+                if (dispHr < 0 && !_loggedSendFailure)
+                {
+                    _loggedSendFailure = true;
+                    AppLog.Warn("DeckLinkOutput", $"DisplayVideoFrameSync failed on '{ActiveDeviceName}': 0x{dispHr:X8}");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_loggedSendFailure)
+                {
+                    _loggedSendFailure = true;
+                    AppLog.Warn("DeckLinkOutput", $"SendVideoFrame error on '{ActiveDeviceName}'.", ex);
+                }
+            }
+            finally
+            {
+                lock (_videoStageLock)
+                {
+                    if (_videoSendingSlot == slot) _videoSendingSlot = -1;
+                }
+            }
+        }
+    }
+
+    private void AudioWorkerLoop()
+    {
+        while (_workersRunning)
+        {
+            _audioSignal.WaitOne(100);
+            while (_workersRunning)
+            {
+                (IntPtr Ptr, int ByteSize, int Frames) item;
+                lock (_audioQueueLock)
+                {
+                    if (_audioQueue.Count == 0) break;
+                    item = _audioQueue.Dequeue();
+                }
 
                 try
                 {
-                    int srcRate = frame.SampleRate > 0 ? frame.SampleRate : (int)BmdAudioSampleRate48kHz;
-                    int neededBytes = DeckLinkAudioResampler.MaximumOutputBytes(frame.Samples, srcRate);
-                    if (_pcm16Buffer == IntPtr.Zero || _pcm16CapacityBytes < neededBytes)
+                    var output = _activeOutput;
+                    if (_workersRunning && output != null && item.Ptr != IntPtr.Zero && item.Frames > 0)
                     {
-                        if (_pcm16Buffer != IntPtr.Zero) Marshal.FreeHGlobal(_pcm16Buffer);
-                        _pcm16Buffer = Marshal.AllocHGlobal(neededBytes);
-                        _pcm16CapacityBytes = neededBytes;
-                    }
-
-                    int outFrames = _audioResampler.Process(
-                        frame,
-                        _pcm16Buffer,
-                        _pcm16CapacityBytes,
-                        gain,
-                        EnableSoftLimiter);
-                    if (outFrames <= 0) return;
-
-                    int hr = _activeOutput.WriteAudioSamplesSync(_pcm16Buffer, (uint)outFrames, out _);
-                    if (hr < 0 && !_loggedSendFailure)
-                    {
-                        _loggedSendFailure = true;
-                        AppLog.Warn("DeckLinkOutput", $"WriteAudioSamplesSync failed on '{ActiveDeviceName}': 0x{hr:X8}");
+                        int hr = output.WriteAudioSamplesSync(item.Ptr, (uint)item.Frames, out _);
+                        if (hr < 0 && !_loggedSendFailure)
+                        {
+                            _loggedSendFailure = true;
+                            AppLog.Warn("DeckLinkOutput", $"WriteAudioSamplesSync failed on '{ActiveDeviceName}': 0x{hr:X8}");
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -446,20 +666,21 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                         AppLog.Warn("DeckLinkOutput", $"SendAudioFrame error on '{ActiveDeviceName}'.", ex);
                     }
                 }
+                finally
+                {
+                    if (item.Ptr != IntPtr.Zero)
+                    {
+                        lock (_audioQueueLock)
+                        {
+                            if (_audioChunkPool.Count < 32 && _audioChunkPoolBytes >= item.ByteSize)
+                                _audioChunkPool.Push(item.Ptr);
+                            else
+                                Marshal.FreeHGlobal(item.Ptr);
+                        }
+                    }
+                }
             }
-        });
-    }
-
-    public void SendBlackFrame(DeckLinkVideoMode? mode = null)
-    {
-        RunOnMta(() =>
-        {
-            lock (_lock)
-            {
-                if (_disposed || !_isEnabled || _activeOutput == null) return;
-                SendBlackFrameLocked(mode ?? _currentMode);
-            }
-        });
+        }
     }
 
     private unsafe void SendBlackFrameLocked(DeckLinkVideoMode mode)
@@ -601,6 +822,8 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     private void DisableOutputLocked()
     {
+        StopWorkersLocked();
+
         ReleaseCom(_reusableFrame);
         _reusableFrame = null;
         _frameWidth = 0;
@@ -774,12 +997,6 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
             {
                 DisableOutputLocked();
                 _isEnabled = false;
-                if (_pcm16Buffer != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(_pcm16Buffer);
-                    _pcm16Buffer = IntPtr.Zero;
-                    _pcm16CapacityBytes = 0;
-                }
             }
         });
     }
@@ -794,12 +1011,25 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 _disposed = true;
                 DisableOutputLocked();
                 _isEnabled = false;
-                if (_pcm16Buffer != IntPtr.Zero)
+                lock (_videoStageLock)
                 {
-                    Marshal.FreeHGlobal(_pcm16Buffer);
-                    _pcm16Buffer = IntPtr.Zero;
-                    _pcm16CapacityBytes = 0;
+                    for (int i = 0; i < _videoStagePtrs.Length; i++)
+                    {
+                        if (_videoStagePtrs[i] != IntPtr.Zero)
+                        {
+                            Marshal.FreeHGlobal(_videoStagePtrs[i]);
+                            _videoStagePtrs[i] = IntPtr.Zero;
+                            _videoStageCaps[i] = 0;
+                        }
+                    }
                 }
+                lock (_audioQueueLock)
+                {
+                    while (_audioChunkPool.Count > 0) Marshal.FreeHGlobal(_audioChunkPool.Pop());
+                    _audioChunkPoolBytes = 0;
+                }
+                _videoSignal.Dispose();
+                _audioSignal.Dispose();
             }
         });
     }

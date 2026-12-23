@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Threading;
 using InstaStream.Core.Interfaces;
 
 namespace InstaStream.Engine.Playback;
@@ -10,9 +12,14 @@ namespace InstaStream.Engine.Playback;
 /// </summary>
 public sealed class AudioFrame : IAudioFrame
 {
+    private const int MaxPooledBuffersPerBucket = 16;
+    private const int MaxPoolableBufferBytes = 1024 * 1024;
+    private static readonly ConcurrentDictionary<int, ConcurrentBag<IntPtr>> BufferPool = new();
+
     private IntPtr _data;
     private int _disposed;
     private readonly bool _ownsData;
+    private readonly bool _returnToPool;
 
     public IntPtr Data
     {
@@ -42,6 +49,21 @@ public sealed class AudioFrame : IAudioFrame
         TimeSpan duration,
         long frameNumber = 0,
         bool ownsData = true)
+        : this(data, sampleRate, channels, samples, format, timestamp, duration, frameNumber, ownsData, returnToPool: false)
+    {
+    }
+
+    private AudioFrame(
+        IntPtr data,
+        int sampleRate,
+        int channels,
+        int samples,
+        AudioSampleFormat format,
+        TimeSpan timestamp,
+        TimeSpan duration,
+        long frameNumber,
+        bool ownsData,
+        bool returnToPool)
     {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         if (channels <= 0) throw new ArgumentOutOfRangeException(nameof(channels));
@@ -56,6 +78,7 @@ public sealed class AudioFrame : IAudioFrame
         Duration = duration;
         FrameNumber = frameNumber;
         _ownsData = ownsData;
+        _returnToPool = returnToPool;
         ByteSize = samples * channels * GetBytesPerSample(format);
     }
 
@@ -74,21 +97,34 @@ public sealed class AudioFrame : IAudioFrame
         int samples,
         TimeSpan timestamp,
         TimeSpan duration,
-        long frameNumber = 0)
+        long frameNumber = 0,
+        bool clearBuffer = true)
     {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         if (channels <= 0) throw new ArgumentOutOfRangeException(nameof(channels));
         if (samples < 0) throw new ArgumentOutOfRangeException(nameof(samples));
 
         int byteSize = checked(Math.Max(4, samples * channels * 4));
-        var ptr = Marshal.AllocHGlobal(byteSize);
+        bool usePool = byteSize <= MaxPoolableBufferBytes;
+        IntPtr ptr = IntPtr.Zero;
+        if (usePool && BufferPool.TryGetValue(byteSize, out var bag))
+        {
+            bag.TryTake(out ptr);
+        }
+        if (ptr == IntPtr.Zero)
+        {
+            ptr = Marshal.AllocHGlobal(byteSize);
+        }
         try
         {
-            unsafe
+            if (clearBuffer)
             {
-                new Span<byte>((void*)ptr, byteSize).Clear();
+                unsafe
+                {
+                    new Span<byte>((void*)ptr, byteSize).Clear();
+                }
             }
-            return new AudioFrame(ptr, sampleRate, channels, samples, AudioSampleFormat.FLT, timestamp, duration, frameNumber, true);
+            return new AudioFrame(ptr, sampleRate, channels, samples, AudioSampleFormat.FLT, timestamp, duration, frameNumber, true, returnToPool: usePool);
         }
         catch
         {
@@ -193,6 +229,15 @@ public sealed class AudioFrame : IAudioFrame
         var ptr = Interlocked.Exchange(ref _data, IntPtr.Zero);
         if (_ownsData && ptr != IntPtr.Zero)
         {
+            if (_returnToPool)
+            {
+                var bag = BufferPool.GetOrAdd(ByteSize, _ => new ConcurrentBag<IntPtr>());
+                if (bag.Count < MaxPooledBuffersPerBucket)
+                {
+                    bag.Add(ptr);
+                    return;
+                }
+            }
             Marshal.FreeHGlobal(ptr);
         }
     }

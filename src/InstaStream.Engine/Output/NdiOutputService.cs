@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using InstaStream.Core.Interfaces;
 
 namespace InstaStream.Engine.Output;
@@ -33,6 +34,8 @@ public sealed class NdiOutputService : INdiOutputService
     private const uint FourCC_BGRA = 0x41524742u; // 'B','G','R','A'
 
     private readonly object _lock = new();
+    private readonly object _videoStageLock = new();
+    private readonly object _audioLock = new();
     private IntPtr _dllHandle = IntPtr.Zero;
     private IntPtr _senderHandle = IntPtr.Zero;
     private IntPtr _planarAudioBuffer = IntPtr.Zero;
@@ -40,6 +43,21 @@ public sealed class NdiOutputService : INdiOutputService
     private IntPtr _blackVideoBuffer = IntPtr.Zero;
     private int _blackVideoWidth = 0;
     private int _blackVideoHeight = 0;
+    private readonly IntPtr[] _videoStagePtrs = new IntPtr[2];
+    private readonly int[] _videoStageCaps = new int[2];
+    private int _videoWriteSlot;
+    private int _videoReadySlot = -1;
+    private int _videoSendingSlot = -1;
+    private int _videoStageW;
+    private int _videoStageH;
+    private int _videoStageStride;
+    private int _videoStageFpsN;
+    private int _videoStageFpsD;
+    private bool _videoStageInterlaced;
+    private bool _videoHasPending;
+    private readonly AutoResetEvent _videoSignal = new(false);
+    private Thread? _videoWorker;
+    private volatile bool _videoWorkerRunning;
     private bool _ndiInitialized;
     private bool _isEnabled = true;
     private bool _disposed;
@@ -143,37 +161,47 @@ public sealed class NdiOutputService : INdiOutputService
         }
     }
 
-    public void SendVideoFrame(IFrame frame, double frameRate = 25.0, bool isInterlaced = false)
+    public unsafe void SendVideoFrame(IFrame frame, double frameRate = 25.0, bool isInterlaced = false)
     {
-        if (frame == null || frame.Data == IntPtr.Zero || frame.Width <= 0 || frame.Height <= 0)
+        if (_disposed || !_isEnabled || _senderHandle == IntPtr.Zero || _fnSendVideoV2 == null ||
+            frame == null || frame.Data == IntPtr.Zero || frame.Width <= 0 || frame.Height <= 0)
             return;
 
-        lock (_lock)
+        var (fpsN, fpsD) = ToNdiRationalFrameRate(frameRate);
+        int stride = frame.Stride > 0 ? frame.Stride : frame.Width * 4;
+        int totalBytes = checked(stride * frame.Height);
+
+        lock (_videoStageLock)
         {
-            if (_disposed || !_isEnabled || _senderHandle == IntPtr.Zero || _fnSendVideoV2 == null)
+            if (_disposed || !_isEnabled || _senderHandle == IntPtr.Zero || !_videoWorkerRunning)
                 return;
 
-            var (fpsN, fpsD) = ToNdiRationalFrameRate(frameRate);
-            int stride = frame.Stride > 0 ? frame.Stride : frame.Width * 4;
-
-            var ndiFrame = new NDIlib_video_frame_v2_t
+            int slot = _videoWriteSlot;
+            if (slot == _videoSendingSlot || slot == _videoReadySlot)
             {
-                xres = frame.Width,
-                yres = frame.Height,
-                FourCC = FourCC_BGRA,
-                frame_rate_N = fpsN,
-                frame_rate_D = fpsD,
-                picture_aspect_ratio = (float)frame.Width / frame.Height,
-                frame_format_type = isInterlaced ? 0 : 1, // 0 = Interleaved (i), 1 = Progressive (p)
-                timecode = NdiTimecodeSynthesize,
-                p_data = frame.Data,
-                line_stride_in_bytes = stride,
-                p_metadata = IntPtr.Zero,
-                timestamp = 0
-            };
+                slot = (_videoSendingSlot != 0 && _videoReadySlot != 0) ? 0 : 1;
+            }
 
-            _fnSendVideoV2(_senderHandle, ref ndiFrame);
+            if (_videoStagePtrs[slot] == IntPtr.Zero || _videoStageCaps[slot] < totalBytes)
+            {
+                if (_videoStagePtrs[slot] != IntPtr.Zero) Marshal.FreeHGlobal(_videoStagePtrs[slot]);
+                _videoStagePtrs[slot] = Marshal.AllocHGlobal(totalBytes);
+                _videoStageCaps[slot] = totalBytes;
+            }
+
+            Buffer.MemoryCopy((void*)frame.Data, (void*)_videoStagePtrs[slot], totalBytes, totalBytes);
+            _videoReadySlot = slot;
+            _videoWriteSlot = 1 - slot;
+            _videoStageW = frame.Width;
+            _videoStageH = frame.Height;
+            _videoStageStride = stride;
+            _videoStageFpsN = fpsN;
+            _videoStageFpsD = fpsD;
+            _videoStageInterlaced = isInterlaced;
+            _videoHasPending = true;
         }
+
+        _videoSignal.Set();
     }
 
     public unsafe void SendAudioFrame(IAudioFrame frame, float gain = 1.0f)
@@ -181,9 +209,11 @@ public sealed class NdiOutputService : INdiOutputService
         if (frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0 || frame.Channels <= 0)
             return;
 
-        lock (_lock)
+        lock (_audioLock)
         {
-            if (_disposed || !_isEnabled || _senderHandle == IntPtr.Zero || _fnSendAudioV2 == null)
+            var sender = _senderHandle;
+            var sendAudioFn = _fnSendAudioV2;
+            if (_disposed || !_isEnabled || sender == IntPtr.Zero || sendAudioFn == null)
                 return;
 
             int samples = frame.Samples;
@@ -241,7 +271,7 @@ public sealed class NdiOutputService : INdiOutputService
                 timestamp = 0
             };
 
-            _fnSendAudioV2(_senderHandle, ref ndiAudio);
+            sendAudioFn(sender, ref ndiAudio);
         }
     }
 
@@ -531,6 +561,7 @@ public sealed class NdiOutputService : INdiOutputService
                 UpdateStatus($"NDI: Failed to register sender \"{SourceName}\"");
                 return false;
             }
+            StartVideoWorkerLocked();
             return true;
         }
         finally
@@ -539,12 +570,104 @@ public sealed class NdiOutputService : INdiOutputService
         }
     }
 
+    private void StartVideoWorkerLocked()
+    {
+        if (_videoWorkerRunning || _senderHandle == IntPtr.Zero || _disposed) return;
+        _videoWorkerRunning = true;
+        _videoWorker = new Thread(VideoWorkerLoop)
+        {
+            IsBackground = true,
+            Name = "NDI-VideoSender"
+        };
+        _videoWorker.Start();
+    }
+
+    private void VideoWorkerLoop()
+    {
+        while (_videoWorkerRunning)
+        {
+            _videoSignal.WaitOne(100);
+            if (!_videoWorkerRunning) break;
+
+            int slot, w, h, stride, fpsN, fpsD;
+            bool interlaced;
+            IntPtr pData;
+            lock (_videoStageLock)
+            {
+                if (!_videoHasPending || _videoReadySlot < 0) continue;
+                slot = _videoReadySlot;
+                _videoSendingSlot = slot;
+                _videoHasPending = false;
+                w = _videoStageW;
+                h = _videoStageH;
+                stride = _videoStageStride;
+                fpsN = _videoStageFpsN;
+                fpsD = _videoStageFpsD;
+                interlaced = _videoStageInterlaced;
+                pData = _videoStagePtrs[slot];
+            }
+
+            try
+            {
+                var sender = _senderHandle;
+                var sendFn = _fnSendVideoV2;
+                if (!_videoWorkerRunning || sender == IntPtr.Zero || sendFn == null || pData == IntPtr.Zero)
+                    continue;
+
+                var ndiFrame = new NDIlib_video_frame_v2_t
+                {
+                    xres = w,
+                    yres = h,
+                    FourCC = FourCC_BGRA,
+                    frame_rate_N = fpsN,
+                    frame_rate_D = fpsD,
+                    picture_aspect_ratio = (float)w / h,
+                    frame_format_type = interlaced ? 0 : 1,
+                    timecode = NdiTimecodeSynthesize,
+                    p_data = pData,
+                    line_stride_in_bytes = stride,
+                    p_metadata = IntPtr.Zero,
+                    timestamp = 0
+                };
+
+                sendFn(sender, ref ndiFrame);
+            }
+            catch { }
+            finally
+            {
+                lock (_videoStageLock)
+                {
+                    if (_videoSendingSlot == slot) _videoSendingSlot = -1;
+                }
+            }
+        }
+    }
+
     private void DestroySenderLocked()
     {
-        if (_senderHandle != IntPtr.Zero && _fnSendDestroy != null)
+        _videoWorkerRunning = false;
+        _videoSignal.Set();
+        var worker = _videoWorker;
+        _videoWorker = null;
+        if (worker != null && worker != Thread.CurrentThread)
         {
-            try { _fnSendDestroy(_senderHandle); } catch { }
-            _senderHandle = IntPtr.Zero;
+            worker.Join(1500);
+        }
+
+        lock (_videoStageLock)
+        {
+            _videoHasPending = false;
+            _videoReadySlot = -1;
+            _videoSendingSlot = -1;
+        }
+
+        lock (_audioLock)
+        {
+            if (_senderHandle != IntPtr.Zero && _fnSendDestroy != null)
+            {
+                try { _fnSendDestroy(_senderHandle); } catch { }
+                _senderHandle = IntPtr.Zero;
+            }
         }
     }
 
@@ -600,6 +723,20 @@ public sealed class NdiOutputService : INdiOutputService
                 Marshal.FreeHGlobal(_blackVideoBuffer);
                 _blackVideoBuffer = IntPtr.Zero;
             }
+
+            lock (_videoStageLock)
+            {
+                for (int i = 0; i < _videoStagePtrs.Length; i++)
+                {
+                    if (_videoStagePtrs[i] != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(_videoStagePtrs[i]);
+                        _videoStagePtrs[i] = IntPtr.Zero;
+                        _videoStageCaps[i] = 0;
+                    }
+                }
+            }
+            _videoSignal.Dispose();
 
             _fnInit = null;
             _fnDestroy = null;

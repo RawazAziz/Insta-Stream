@@ -36,6 +36,9 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
     private bool _isRunning;
     private SKImage? _logoImage;
     private SKImage? _scaledLogoImage;
+    private byte[]? _scaledLogoBytes;
+    private int[]? _scaledLogoRowMinX;
+    private int[]? _scaledLogoRowMaxX;
     private int _scaledLogoW;
     private int _scaledLogoH;
     private string? _logoPath;
@@ -117,13 +120,16 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
     public double MediaOverlayOpacity { get; set; } = 1.0;
     public bool HasMediaOverlay => _staticOverlayBytes != null || _mediaOverlaySourceBitmap != null || _mediaOverlayPlayer != null;
 
-    private bool HasVectorSkiaOverlays =>
-        (IsLogoEnabled && _logoImage != null) ||
+    private bool HasNonLogoVectorOverlays =>
         IsClockEnabled ||
         (IsLowerThirdEnabled && (!string.IsNullOrWhiteSpace(LowerThirdTitle) || !string.IsNullOrWhiteSpace(LowerThirdSubtitle))) ||
         (IsTickerEnabled && !string.IsNullOrWhiteSpace(TickerText)) ||
         (IsSubtitlesEnabled && !string.IsNullOrWhiteSpace(ActiveSubtitleText)) ||
         !_customElements.IsEmpty;
+
+    private bool HasVectorSkiaOverlays =>
+        (IsLogoEnabled && _logoImage != null) ||
+        HasNonLogoVectorOverlays;
 
     public bool IsFadeOutActive { get; set; }
     public int CanvasWidth => _canvasWidth;
@@ -148,10 +154,7 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             IsInterlaced = isInterlaced;
             _tickerX = _canvasWidth;
 
-            _scaledLogoImage?.Dispose();
-            _scaledLogoImage = null;
-            _scaledLogoW = 0;
-            _scaledLogoH = 0;
+            InvalidateScaledLogoLocked();
             DisposeSkiaPaintCacheLocked();
 
             if (_mediaOverlaySourceBitmap != null)
@@ -387,10 +390,7 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             _logoPath = path;
             _logoImage?.Dispose();
             _logoImage = null;
-            _scaledLogoImage?.Dispose();
-            _scaledLogoImage = null;
-            _scaledLogoW = 0;
-            _scaledLogoH = 0;
+            InvalidateScaledLogoLocked();
             DisposeSkiaPaintCacheLocked();
 
             if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
@@ -659,7 +659,8 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             else
             {
                 bool hasMedia;
-                bool hasVector;
+                bool hasLogo;
+                bool hasOtherVector;
                 lock (_lock)
                 {
                     var outInfo = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
@@ -701,8 +702,9 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
                     }
 
                     hasMedia = HasMediaOverlay;
-                    hasVector = HasVectorSkiaOverlays;
-                    if (hasVector && !hasMedia)
+                    hasLogo = IsLogoEnabled && _logoImage != null;
+                    hasOtherVector = HasNonLogoVectorOverlays;
+                    if (hasOtherVector && !hasMedia)
                     {
                         DrawBroadcastOverlaysLocked(canvas, canvasW, canvasH);
                     }
@@ -714,11 +716,16 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
                     BlendMediaOverlayDirect(output.Data, output.Stride, canvasW, canvasH);
                 }
 
-                if (hasVector && hasMedia)
+                if (hasLogo && (!hasOtherVector || hasMedia))
+                {
+                    BlendScaledLogoDirect(output.Data, output.Stride, canvasW, canvasH);
+                }
+
+                if (hasOtherVector && hasMedia)
                 {
                     lock (_lock)
                     {
-                        if (HasVectorSkiaOverlays)
+                        if (HasNonLogoVectorOverlays)
                         {
                             var outInfo = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
                             using var overlaySurf = SKSurface.Create(outInfo, output.Data, output.Stride);
@@ -745,11 +752,13 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
     private void ApplyActiveOverlays(IntPtr targetData, int targetStride, int canvasW, int canvasH)
     {
         bool hasMedia;
-        bool hasVector;
+        bool hasLogo;
+        bool hasOtherVector;
         lock (_lock)
         {
             hasMedia = HasMediaOverlay;
-            hasVector = HasVectorSkiaOverlays;
+            hasLogo = IsLogoEnabled && _logoImage != null;
+            hasOtherVector = HasNonLogoVectorOverlays;
         }
 
         if (hasMedia)
@@ -757,7 +766,14 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             BlendMediaOverlayDirect(targetData, targetStride, canvasW, canvasH);
         }
 
-        if (hasVector)
+        // Fast direct-blend path when only the corner logo bug is enabled (avoids per-frame SKSurface creation)
+        if (hasLogo && !hasOtherVector)
+        {
+            BlendScaledLogoDirect(targetData, targetStride, canvasW, canvasH);
+            return;
+        }
+
+        if (hasLogo || hasOtherVector)
         {
             lock (_lock)
             {
@@ -771,6 +787,101 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
                 }
             }
         }
+    }
+
+    private void InvalidateScaledLogoLocked()
+    {
+        _scaledLogoImage?.Dispose();
+        _scaledLogoImage = null;
+        _scaledLogoBytes = null;
+        _scaledLogoRowMinX = null;
+        _scaledLogoRowMaxX = null;
+        _scaledLogoW = 0;
+        _scaledLogoH = 0;
+    }
+
+    private unsafe void EnsureScaledLogoLocked(int canvasH)
+    {
+        if (_logoImage == null) return;
+        int targetH = Math.Max(1, (int)Math.Round(canvasH * Math.Clamp(LogoScale, 0.04, 0.35)));
+        float aspect = (float)_logoImage.Width / Math.Max(1, _logoImage.Height);
+        int targetW = Math.Max(1, (int)Math.Round(targetH * aspect));
+
+        if (_scaledLogoImage != null && _scaledLogoBytes != null && _scaledLogoW == targetW && _scaledLogoH == targetH)
+            return;
+
+        InvalidateScaledLogoLocked();
+        using var scaledSurf = SKSurface.Create(new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        if (scaledSurf == null) return;
+
+        scaledSurf.Canvas.Clear(SKColors.Transparent);
+        scaledSurf.Canvas.DrawImage(_logoImage, SKRect.Create(0, 0, targetW, targetH),
+            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
+        scaledSurf.Canvas.Flush();
+
+        var bytes = new byte[targetW * targetH * 4];
+        fixed (byte* pDst = bytes)
+        {
+            if (scaledSurf.ReadPixels(new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Unpremul), (IntPtr)pDst, targetW * 4, 0, 0))
+            {
+                var rowMin = new int[targetH];
+                var rowMax = new int[targetH];
+                ClipMediaCgPlayer.ComputeActiveRowBounds(bytes, targetW, targetH, rowMin, rowMax, out _, out _);
+                _scaledLogoBytes = bytes;
+                _scaledLogoRowMinX = rowMin;
+                _scaledLogoRowMaxX = rowMax;
+            }
+        }
+
+        _scaledLogoImage = scaledSurf.Snapshot();
+        _scaledLogoW = targetW;
+        _scaledLogoH = targetH;
+    }
+
+    private void BlendScaledLogoDirect(IntPtr dstData, int dstStride, int canvasW, int canvasH)
+    {
+        byte[]? logoBytes;
+        int[]? rowMinX;
+        int[]? rowMaxX;
+        int logoW, logoH, x, y;
+        double opacity;
+
+        lock (_lock)
+        {
+            if (!IsLogoEnabled || _logoImage == null) return;
+            EnsureScaledLogoLocked(canvasH);
+            logoBytes = _scaledLogoBytes;
+            rowMinX = _scaledLogoRowMinX;
+            rowMaxX = _scaledLogoRowMaxX;
+            logoW = _scaledLogoW;
+            logoH = _scaledLogoH;
+            if (logoBytes == null || logoW <= 0 || logoH <= 0) return;
+
+            float safeMarginX = canvasW * 0.03f;
+            float safeMarginY = canvasH * 0.04f;
+            x = (int)Math.Round(LogoCorner is BugCorner.TopLeft or BugCorner.BottomLeft
+                ? safeMarginX
+                : canvasW - safeMarginX - logoW);
+            y = (int)Math.Round(LogoCorner is BugCorner.TopLeft or BugCorner.TopRight
+                ? safeMarginY
+                : canvasH - safeMarginY - logoH - (IsTickerEnabled ? canvasH * 0.06f : 0f));
+            opacity = Math.Clamp(LogoOpacity, 0.05, 1.0);
+        }
+
+        int srcX = x < 0 ? -x : 0;
+        int srcY = y < 0 ? -y : 0;
+        int dstX = Math.Max(0, x);
+        int dstY = Math.Max(0, y);
+        int drawW = Math.Min(logoW - srcX, canvasW - dstX);
+        int drawH = Math.Min(logoH - srcY, canvasH - dstY);
+        if (drawW <= 0 || drawH <= 0) return;
+
+        BlendBgraSpansUnsafe(
+            dstData, dstStride, dstX, dstY,
+            logoBytes, logoW * 4, srcX, srcY,
+            drawW, drawH,
+            rowMinX, rowMaxX, srcY,
+            opacity);
     }
 
     private void BlendMediaOverlayDirect(IntPtr dstData, int dstStride, int canvasW, int canvasH)
@@ -861,9 +972,10 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             byte* pSrcBase = pSrcFixed;
             byte* pDstBase = (byte*)dstBase;
 
-            if (height >= 96)
+            // Avoid ThreadPool scheduling overhead for corner logos and small/medium overlays
+            if ((long)width * height >= 400_000)
             {
-                const int ChunkSize = 32;
+                const int ChunkSize = 128;
                 int chunks = (height + ChunkSize - 1) / ChunkSize;
                 Parallel.For(0, chunks, chunkIdx =>
                 {
@@ -1098,35 +1210,22 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             // 1. Station Logo / Bug (pre-scaled once to target canvas dimensions)
             if (IsLogoEnabled && _logoImage != null)
             {
-                int targetH = Math.Max(1, (int)Math.Round(h * Math.Clamp(LogoScale, 0.04, 0.35)));
-                float aspect = (float)_logoImage.Width / Math.Max(1, _logoImage.Height);
-                int targetW = Math.Max(1, (int)Math.Round(targetH * aspect));
-
-                if (_scaledLogoImage == null || _scaledLogoW != targetW || _scaledLogoH != targetH)
+                EnsureScaledLogoLocked(intH);
+                int targetW = _scaledLogoW;
+                int targetH = _scaledLogoH;
+                if (targetW > 0 && targetH > 0)
                 {
-                    _scaledLogoImage?.Dispose();
-                    using var scaledSurf = SKSurface.Create(new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Unpremul));
-                    if (scaledSurf != null)
-                    {
-                        scaledSurf.Canvas.Clear(SKColors.Transparent);
-                        scaledSurf.Canvas.DrawImage(_logoImage, SKRect.Create(0, 0, targetW, targetH),
-                            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
-                        _scaledLogoImage = scaledSurf.Snapshot();
-                        _scaledLogoW = targetW;
-                        _scaledLogoH = targetH;
-                    }
+                    float x = LogoCorner is BugCorner.TopLeft or BugCorner.BottomLeft
+                        ? safeMarginX
+                        : w - safeMarginX - targetW;
+                    float y = LogoCorner is BugCorner.TopLeft or BugCorner.TopRight
+                        ? safeMarginY
+                        : h - safeMarginY - targetH - (IsTickerEnabled ? h * 0.06f : 0f);
+
+                    _logoPaint!.Color = SKColors.White.WithAlpha((byte)Math.Clamp(LogoOpacity * 255.0, 0, 255));
+                    canvas.DrawImage(_scaledLogoImage ?? _logoImage, SKRect.Create(x, y, targetW, targetH),
+                        new SKSamplingOptions(SKFilterMode.Nearest), _logoPaint);
                 }
-
-                float x = LogoCorner is BugCorner.TopLeft or BugCorner.BottomLeft
-                    ? safeMarginX
-                    : w - safeMarginX - targetW;
-                float y = LogoCorner is BugCorner.TopLeft or BugCorner.TopRight
-                    ? safeMarginY
-                    : h - safeMarginY - targetH - (IsTickerEnabled ? h * 0.06f : 0f);
-
-                _logoPaint!.Color = SKColors.White.WithAlpha((byte)Math.Clamp(LogoOpacity * 255.0, 0, 255));
-                canvas.DrawImage(_scaledLogoImage ?? _logoImage, SKRect.Create(x, y, targetW, targetH),
-                    new SKSamplingOptions(SKFilterMode.Nearest), _logoPaint);
             }
 
             // 2. Live Broadcast Clock Pill
@@ -1253,8 +1352,7 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             _staticOverlayBytes = null;
             _staticRowMinX = null;
             _staticRowMaxX = null;
-            _scaledLogoImage?.Dispose();
-            _scaledLogoImage = null;
+            InvalidateScaledLogoLocked();
             _logoImage?.Dispose();
             _logoImage = null;
             DisposeSkiaPaintCacheLocked();
