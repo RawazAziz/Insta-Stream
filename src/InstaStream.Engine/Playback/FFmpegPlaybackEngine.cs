@@ -747,6 +747,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             {
                 nAudio.ClearBuffer();
             }
+            (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
 
             if (State == PlaybackState.Paused && _currentDecoder.HasVideo)
             {
@@ -827,6 +828,11 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         string? errorMsg = null;
         bool highResTimerActive = false;
         int consecutiveVideoSkips = 0;
+        bool hasPtsAnchor = false;
+        TimeSpan anchorPts = TimeSpan.Zero;
+        TimeSpan anchorWall = TimeSpan.Zero;
+        TimeSpan lastVideoPts = TimeSpan.MinValue;
+        double lastSpeed = _speed;
 
         try { highResTimerActive = timeBeginPeriod(1) == 0; } catch { }
 
@@ -838,6 +844,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             {
                 await Task.Delay(15, token).ConfigureAwait(false);
                 nextTargetElapsed = stopwatch.Elapsed;
+                hasPtsAnchor = false;
                 consecutiveVideoSkips = 0;
                 continue;
             }
@@ -855,6 +862,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                     {
                         await SeekCoreAsync(item.InPoint).ConfigureAwait(false);
                         nextTargetElapsed = stopwatch.Elapsed;
+                        hasPtsAnchor = false;
+                        lastVideoPts = TimeSpan.MinValue;
+                        consecutiveVideoSkips = 0;
                         continue;
                     }
                     reachedOutOrEos = true;
@@ -880,7 +890,11 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                             _position = item.InPoint;
                             _lastAudioPosition = item.InPoint;
                             (_audioOutput as NAudioOutput)?.ClearBuffer();
+                            (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
                             nextTargetElapsed = stopwatch.Elapsed;
+                            hasPtsAnchor = false;
+                            lastVideoPts = TimeSpan.MinValue;
+                            consecutiveVideoSkips = 0;
                             continue;
                         }
                         reachedOutOrEos = true;
@@ -892,6 +906,39 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                     {
                         stepInterval = frame.Duration > TimeSpan.Zero ? frame.Duration : _defaultFrameInterval;
                         _position = frame.Timestamp;
+
+                        if (lastSpeed != _speed)
+                        {
+                            lastSpeed = _speed;
+                            hasPtsAnchor = false;
+                        }
+
+                        var pacedInterval = TimeSpan.FromTicks((long)(stepInterval.Ticks / _speed));
+                        bool isFileWithDuration = effectiveEnd > TimeSpan.Zero;
+                        if (isFileWithDuration)
+                        {
+                            if (!hasPtsAnchor || frame.Timestamp < anchorPts)
+                            {
+                                anchorPts = frame.Timestamp;
+                                anchorWall = stopwatch.Elapsed;
+                                nextTargetElapsed = anchorWall;
+                                hasPtsAnchor = true;
+                            }
+                            else if (frame.Timestamp > lastVideoPts)
+                            {
+                                // Anchor pacing to actual decoded PTS so VFR/imperfect FPS headers never drift into slow motion
+                                nextTargetElapsed = anchorWall + TimeSpan.FromTicks((long)((frame.Timestamp - anchorPts).Ticks / _speed));
+                            }
+                            else
+                            {
+                                nextTargetElapsed += pacedInterval;
+                            }
+                        }
+                        else
+                        {
+                            nextTargetElapsed += pacedInterval;
+                        }
+                        lastVideoPts = frame.Timestamp;
 
                         if (_cgEngine != null)
                         {
@@ -907,21 +954,20 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
                         if (_currentDecoder.HasAudio)
                         {
-                            await PumpAudioUntilAsync(_position + TimeSpan.FromMilliseconds(85), token).ConfigureAwait(false);
+                            // Keep a healthy 200 ms audio cushion ahead of video so short render/decode hiccups never crackle
+                            await PumpAudioUntilAsync(_position + TimeSpan.FromMilliseconds(200), token).ConfigureAwait(false);
                         }
                         else
                         {
                             DecayAudioMeters();
                         }
 
-                        var projectedTarget = nextTargetElapsed + TimeSpan.FromTicks((long)(stepInterval.Ticks / _speed));
-                        var lag = stopwatch.Elapsed - projectedTarget;
+                        var lag = stopwatch.Elapsed - nextTargetElapsed;
                         if (lag > stepInterval &&
-                            lag <= TimeSpan.FromMilliseconds(350) &&
-                            consecutiveVideoSkips < 3 &&
+                            lag <= TimeSpan.FromSeconds(2) &&
+                            consecutiveVideoSkips < 6 &&
                             remaining > TimeSpan.FromMilliseconds(120) &&
-                            !useDissolve &&
-                            _nextItemTransition is not (TransitionType.Dissolve or TransitionType.Wipe))
+                            !useDissolve)
                         {
                             skipRenderForCatchup = true;
                             consecutiveVideoSkips++;
@@ -929,7 +975,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                         else
                         {
                             consecutiveVideoSkips = 0;
-                            await DeliverVideoFrameAsync(frame, alpha, useDissolve, transition).ConfigureAwait(false);
+                            bool captureForTransition = _nextItemTransition is TransitionType.Dissolve or TransitionType.Wipe &&
+                                                        remaining <= TimeSpan.FromSeconds(1.5);
+                            await DeliverVideoFrameAsync(frame, alpha, useDissolve, transition, captureForTransition).ConfigureAwait(false);
                         }
                     }
 
@@ -948,7 +996,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                             _position = item.InPoint;
                             _lastAudioPosition = item.InPoint;
                             (_audioOutput as NAudioOutput)?.ClearBuffer();
+                            (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
                             nextTargetElapsed = stopwatch.Elapsed;
+                            hasPtsAnchor = false;
+                            consecutiveVideoSkips = 0;
                             continue;
                         }
                         reachedOutOrEos = true;
@@ -964,6 +1015,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                         await ProcessAudioFrameAsync(audioFrame).ConfigureAwait(false);
                     }
 
+                    nextTargetElapsed += TimeSpan.FromTicks((long)(stepInterval.Ticks / _speed));
                     PositionChanged?.Invoke(this, new PositionChangedArgs(_currentItem, _position));
                 }
                 else
@@ -972,13 +1024,12 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                     break;
                 }
 
-                // Real-time Stopwatch pacing without accumulated sleep overshoot drift
-                var pacedInterval = TimeSpan.FromTicks((long)(stepInterval.Ticks / _speed));
-                nextTargetElapsed += pacedInterval;
-
                 var now = stopwatch.Elapsed;
-                if (now > nextTargetElapsed + TimeSpan.FromMilliseconds(350))
+                if (now > nextTargetElapsed + TimeSpan.FromSeconds(2))
                 {
+                    // Re-anchor only after a major stall (OS sleep/hibernate) so ordinary hiccups catch up instead of running slow
+                    anchorPts = _position;
+                    anchorWall = now;
                     nextTargetElapsed = now;
                     consecutiveVideoSkips = 0;
                 }
@@ -1172,7 +1223,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         IFrame rawFrame,
         double alpha,
         bool useDissolve,
-        TransitionType transition = TransitionType.Cut)
+        TransitionType transition = TransitionType.Cut,
+        bool captureSnapshot = true)
     {
         double clipFps = _currentItem?.FrameRate > 0 ? _currentItem.FrameRate : 25.0;
         var aspect = _currentItem?.AspectRatioMode ?? DefaultAspectRatioMode;
@@ -1190,8 +1242,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         try
         {
-            // Only pay the full-frame snapshot copy cost when the upcoming item uses Dissolve or Wipe
-            if (_nextItemTransition is TransitionType.Dissolve or TransitionType.Wipe)
+            // Only pay the full-frame snapshot copy cost when approaching a Dissolve or Wipe transition
+            if (captureSnapshot && _nextItemTransition is TransitionType.Dissolve or TransitionType.Wipe)
             {
                 SnapshotLastFrame(finalFrame);
             }
@@ -1324,8 +1376,15 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         if (_currentDecoder == null || !_currentDecoder.HasAudio) return;
 
         int pulled = 0;
+        var nAudioOut = _audioOutput as NAudioOutput;
         while (_lastAudioPosition <= targetTimestamp && pulled++ < 32 && !token.IsCancellationRequested)
         {
+            // Avoid bursting past WaveOut buffer headroom and silently dropping audio samples
+            if (nAudioOut != null && nAudioOut.BufferedDuration >= TimeSpan.FromMilliseconds(450))
+            {
+                break;
+            }
+
             var audioFrame = await _currentDecoder.ReadNextAudioFrameAsync(token).ConfigureAwait(false);
             if (audioFrame == null)
             {

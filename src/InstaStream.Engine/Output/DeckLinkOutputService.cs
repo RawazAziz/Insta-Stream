@@ -377,7 +377,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
             {
                 uint* pClear = (uint*)dstPtr;
                 int clearPixels = targetW * targetH;
-                for (int i = 0; i < clearPixels; i++) pClear[i] = 0xFF000000u;
+                new Span<uint>(pClear, clearPixels).Fill(0xFF000000u);
 
                 int copyW = Math.Min(frame.Width, targetW);
                 int copyH = Math.Min(frame.Height, targetH);
@@ -468,6 +468,20 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
         }
 
         _audioSignal.Set();
+    }
+
+    public void ResetAudioBuffer()
+    {
+        lock (_audioQueueLock)
+        {
+            _audioResampler.Reset();
+            while (_audioQueue.Count > 0)
+            {
+                var item = _audioQueue.Dequeue();
+                if (_audioChunkPool.Count < 32) _audioChunkPool.Push(item.Ptr);
+                else Marshal.FreeHGlobal(item.Ptr);
+            }
+        }
     }
 
     public unsafe void SendBlackFrame(DeckLinkVideoMode? mode = null)

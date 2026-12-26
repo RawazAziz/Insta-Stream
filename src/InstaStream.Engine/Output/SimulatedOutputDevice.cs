@@ -159,9 +159,21 @@ public class SimulatedOutputDevice : IOutputDevice
                 }
                 _lastFrameUtc = DateTime.UtcNow;
 
-                var width = frame.Width;
-                var height = frame.Height;
-                var stride = frame.Stride > 0 ? frame.Stride : width * 4;
+                var srcWidth = frame.Width;
+                var srcHeight = frame.Height;
+                var srcStride = frame.Stride > 0 ? frame.Stride : srcWidth * 4;
+
+                // Downscale large frames for the small console preview monitor to slash memory copy & UI upload cost
+                int scaleFactor = 1;
+                if (!IsFullscreenActive)
+                {
+                    if (srcWidth >= 2560) scaleFactor = 4;
+                    else if (srcWidth >= 1280) scaleFactor = 2;
+                }
+
+                int width = scaleFactor > 1 ? Math.Max(1, srcWidth / scaleFactor) : srcWidth;
+                int height = scaleFactor > 1 ? Math.Max(1, srcHeight / scaleFactor) : srcHeight;
+                int stride = scaleFactor > 1 ? width * 4 : srcStride;
                 var bufferSize = stride * height;
 
                 int writeSlot = _writeSlot;
@@ -175,7 +187,24 @@ public class SimulatedOutputDevice : IOutputDevice
                 {
                     fixed (byte* pDst = writeBuf)
                     {
-                        Buffer.MemoryCopy((void*)frame.Data, pDst, bufferSize, bufferSize);
+                        if (scaleFactor == 1)
+                        {
+                            Buffer.MemoryCopy((void*)frame.Data, pDst, bufferSize, bufferSize);
+                        }
+                        else
+                        {
+                            byte* pSrcBase = (byte*)frame.Data;
+                            uint* pDst32 = (uint*)pDst;
+                            for (int y = 0; y < height; y++)
+                            {
+                                uint* pSrcRow = (uint*)(pSrcBase + ((long)y * scaleFactor * srcStride));
+                                uint* pDstRow = pDst32 + ((long)y * width);
+                                for (int x = 0; x < width; x++)
+                                {
+                                    pDstRow[x] = pSrcRow[x * scaleFactor];
+                                }
+                            }
+                        }
                     }
                 }
 

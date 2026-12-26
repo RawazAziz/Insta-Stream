@@ -271,7 +271,7 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
 
         var duration = TimeSpan.FromSeconds((double)samples / sr);
         var audioTs = _audioFrameNumber == 0 ? TimeSpan.Zero : TimeSpan.FromTicks(_position.Ticks);
-        var af = AudioFrame.AllocateFloat32(sr, ch, samples, audioTs, duration, _audioFrameNumber++);
+        var af = AudioFrame.AllocateFloat32(sr, ch, samples, audioTs, duration, _audioFrameNumber++, clearBuffer: false);
 
         float* pDst = (float*)af.Data;
         int channelStrideFloats = aFrame.channel_stride_in_bytes > 0 ? aFrame.channel_stride_in_bytes / 4 : samples;

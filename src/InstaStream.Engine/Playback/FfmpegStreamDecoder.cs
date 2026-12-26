@@ -354,7 +354,7 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
 
                 var duration = TimeSpan.FromSeconds((double)samplesPerChunk / 48000.0);
                 var ts = TimeSpan.FromSeconds(_audioFrameNumber * 0.04);
-                var af = AudioFrame.AllocateFloat32(48000, 2, samplesPerChunk, ts, duration, _audioFrameNumber++);
+                var af = AudioFrame.AllocateFloat32(48000, 2, samplesPerChunk, ts, duration, _audioFrameNumber++, clearBuffer: false);
                 Marshal.Copy(buf, 0, af.Data, bytesPerChunk);
 
                 _audioQueue.Enqueue(af);
@@ -462,13 +462,13 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
         if (cancellationToken.IsCancellationRequested) return null;
 
         var interval = TimeSpan.FromSeconds(1.0 / _frameRate);
-        var frame = VideoFrame.AllocateBgra32(_width, _height, _position, interval, _frameNumber++);
-        frame.CopyFrom(_frameScratch);
+        var frame = VideoFrame.AllocateBgra32(_width, _height, _position, interval, _frameNumber++, clearBuffer: false);
         unsafe
         {
-            byte* p = (byte*)frame.Data;
-            int total = frame.BufferSize;
-            for (int i = 3; i < total; i += 4) p[i] = 255;
+            fixed (byte* pSrc = _frameScratch)
+            {
+                MediaFoundationVideoDecoder.CopyRgb32AsOpaqueBgra32((IntPtr)pSrc, _frameBytes, _width, _height, _width * 4, frame.Data, frame.Stride);
+            }
         }
         _position += interval;
         return frame;

@@ -28,6 +28,13 @@ public sealed class NAudioOutput : IAudioOutput
     public bool EnableSoftLimiter { get; set; } = true;
     public bool IsAvailable { get; private set; }
     public string StatusMessage { get; private set; } = "Audio Idle";
+    public TimeSpan BufferedDuration
+    {
+        get
+        {
+            lock (_lock) return _buffer?.BufferedDuration ?? TimeSpan.Zero;
+        }
+    }
 
     public double Volume
     {
@@ -69,15 +76,15 @@ public sealed class NAudioOutput : IAudioOutput
                 var format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
                 _buffer = new BufferedWaveProvider(format)
                 {
-                    BufferDuration = TimeSpan.FromMilliseconds(600),
+                    BufferDuration = TimeSpan.FromMilliseconds(1200),
                     DiscardOnBufferOverflow = true,
                     ReadFully = true
                 };
 
                 _waveOut = new WaveOutEvent
                 {
-                    DesiredLatency = 80,
-                    NumberOfBuffers = 3
+                    DesiredLatency = 120,
+                    NumberOfBuffers = 4
                 };
                 _waveOut.Init(_buffer);
 

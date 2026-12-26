@@ -40,7 +40,7 @@ public sealed class ClipMediaCgPlayer : IDisposable
     private CancellationTokenSource? _cts;
     private Process? _ffmpegProcess;
     private Task? _workerTask;
-    private bool _disposed;
+    private int _disposed;
 
     public string FilePath => _filePath;
     public int Width => _width;
@@ -99,7 +99,8 @@ public sealed class ClipMediaCgPlayer : IDisposable
             var psi = new ProcessStartInfo
             {
                 FileName = ffmpegExe,
-                Arguments = $"-hide_banner -loglevel error -threads 0 {loopArg}-i \"{safeInput}\" -an -vf \"{vf}\" -r {fpsStr} -f rawvideo -pix_fmt bgra pipe:1",
+                // Cap FFmpeg threads so animated CG overlays cannot starve the main playout decoder/audio
+                Arguments = $"-hide_banner -loglevel error -threads 2 {loopArg}-i \"{safeInput}\" -an -vf \"{vf}\" -r {fpsStr} -f rawvideo -pix_fmt bgra pipe:1",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -119,9 +120,24 @@ public sealed class ClipMediaCgPlayer : IDisposable
                 }
                 proc.BeginErrorReadLine();
 
+                bool abortedBeforeRegister = false;
                 lock (_swapLock)
                 {
-                    _ffmpegProcess = proc;
+                    if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+                    {
+                        abortedBeforeRegister = true;
+                    }
+                    else
+                    {
+                        _ffmpegProcess = proc;
+                    }
+                }
+                if (abortedBeforeRegister)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    try { proc.Dispose(); } catch { }
+                    proc = null;
+                    break;
                 }
 
                 var stdout = proc.StandardOutput.BaseStream;
@@ -172,15 +188,20 @@ public sealed class ClipMediaCgPlayer : IDisposable
             }
             finally
             {
+                bool shouldDispose = false;
                 lock (_swapLock)
                 {
                     if (ReferenceEquals(_ffmpegProcess, proc))
+                    {
                         _ffmpegProcess = null;
+                        shouldDispose = true;
+                    }
                 }
-                if (proc != null)
+                // Only the thread that clears _ffmpegProcess kills/disposes it, preventing Process.Close() NullReferenceException races
+                if (shouldDispose && proc != null)
                 {
                     try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-                    proc.Dispose();
+                    try { proc.Dispose(); } catch { }
                 }
             }
 
@@ -455,10 +476,10 @@ public sealed class ClipMediaCgPlayer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-        try { _cts?.Cancel(); } catch { }
+        var cts = _cts;
+        try { cts?.Cancel(); } catch { }
 
         Process? proc;
         lock (_swapLock)
@@ -469,15 +490,15 @@ public sealed class ClipMediaCgPlayer : IDisposable
         if (proc != null)
         {
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            proc.Dispose();
+            try { proc.Dispose(); } catch { }
         }
 
         if (_workerTask != null)
         {
-            try { _workerTask.Wait(300); } catch { }
+            try { _workerTask.Wait(1000); } catch { }
         }
-        _cts?.Dispose();
         _cts = null;
-        _firstFrameEvent.Dispose();
+        try { cts?.Dispose(); } catch { }
+        try { _firstFrameEvent.Dispose(); } catch { }
     }
 }

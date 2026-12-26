@@ -267,25 +267,36 @@ public partial class MainWindow : Window
 
     private void ScheduleColumnLayoutSave()
     {
-        _columnSaveDebounceCts?.Cancel();
-        _columnSaveDebounceCts?.Dispose();
+        var previous = _columnSaveDebounceCts;
+        try { previous?.Cancel(); } catch (ObjectDisposedException) { }
+
         var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _columnSaveDebounceCts = cts;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(300, cts.Token).ConfigureAwait(false);
-                if (cts.Token.IsCancellationRequested) return;
+                await Task.Delay(300, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested) return;
                 await Dispatcher.InvokeAsync(CaptureAndNotifyColumnLayout);
             }
             catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
             catch (Exception ex)
             {
                 AppLog.Warn("MainWindow", "Failed saving rundown column layout.", ex);
             }
-        }, cts.Token);
+            finally
+            {
+                if (ReferenceEquals(_columnSaveDebounceCts, cts))
+                {
+                    _columnSaveDebounceCts = null;
+                }
+                cts.Dispose();
+            }
+        });
     }
 
     private void CaptureAndNotifyColumnLayout()
