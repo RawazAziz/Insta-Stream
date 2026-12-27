@@ -515,13 +515,13 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                         }
 
                         hr = sample.ConvertToContiguousBuffer(out var mediaBuffer);
-                        if (hr != 0 || mediaBuffer == null)
-                        {
-                            continue;
-                        }
-
                         try
                         {
+                            if (hr != 0 || mediaBuffer == null)
+                            {
+                                continue;
+                            }
+
                             hr = mediaBuffer.Lock(out var pBufferData, out _, out int currentLength);
                             if (hr != 0 || pBufferData == IntPtr.Zero || currentLength <= 0)
                             {
@@ -546,9 +546,17 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
 
                                 try
                                 {
-                                    if (_audioIsFloat || _audioBitsPerSample == 32)
+                                    if (_audioIsFloat)
                                     {
                                         audioFrame.CopyFromFloat(pBufferData, currentLength);
+                                    }
+                                    else if (_audioBitsPerSample == 32)
+                                    {
+                                        audioFrame.CopyFromPcm32IntToFloat(pBufferData, currentLength);
+                                    }
+                                    else if (_audioBitsPerSample == 24)
+                                    {
+                                        audioFrame.CopyFromPcm24ToFloat(pBufferData, currentLength);
                                     }
                                     else
                                     {
@@ -571,7 +579,10 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                         }
                         finally
                         {
-                            Marshal.ReleaseComObject(mediaBuffer);
+                            if (mediaBuffer != null)
+                            {
+                                Marshal.ReleaseComObject(mediaBuffer);
+                            }
                         }
                     }
                     finally
@@ -640,13 +651,13 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                         _position = timestamp;
 
                         hr = sample.ConvertToContiguousBuffer(out var mediaBuffer);
-                        if (hr != 0 || mediaBuffer == null)
-                        {
-                            continue;
-                        }
-
                         try
                         {
+                            if (hr != 0 || mediaBuffer == null)
+                            {
+                                continue;
+                            }
+
                             hr = mediaBuffer.Lock(out var pBufferData, out _, out int currentLength);
                             if (hr != 0 || pBufferData == IntPtr.Zero)
                             {
@@ -678,7 +689,10 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                         }
                         finally
                         {
-                            Marshal.ReleaseComObject(mediaBuffer);
+                            if (mediaBuffer != null)
+                            {
+                                Marshal.ReleaseComObject(mediaBuffer);
+                            }
                         }
                     }
                     finally
@@ -797,6 +811,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                         int hr = _sourceReader.SetCurrentPosition(ref guidNull, pvar);
                         if (hr == 0)
                         {
+                            _sourceReader.Flush(MF_SOURCE_READER_ALL_STREAMS);
                             _position = position;
                             _frameNumber = (long)(_position.TotalSeconds * _frameRate);
                             _isEndOfStream = position >= _duration && _duration > TimeSpan.Zero;

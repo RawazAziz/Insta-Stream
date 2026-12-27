@@ -36,6 +36,7 @@ public partial class App : Application
     {
         base.OnStartup(e);
         RegisterGlobalExceptionHandlers();
+        RealTimePriority.DisableProcessPowerThrottling();
         AppLog.Info("App", "Insta Stream starting up.");
 
         try

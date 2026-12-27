@@ -13,8 +13,15 @@ namespace InstaStream.Engine.Playback;
 public sealed class VideoFrame : IFrame
 {
     private const int MaxPooledBuffersPerBucket = 8;
+    private const int MaxBuckets = 4;
     private const int MaxPoolableBufferBytes = 32 * 1024 * 1024;
-    private static readonly ConcurrentDictionary<int, ConcurrentBag<IntPtr>> BufferPool = new();
+    private sealed class PoolBucket
+    {
+        public readonly ConcurrentBag<IntPtr> Items = new();
+        public int Count;
+    }
+    private static readonly ConcurrentDictionary<int, PoolBucket> BufferPool = new();
+    private static int _bucketCount;
 
     private IntPtr _data;
     private int _disposed;
@@ -104,9 +111,9 @@ public sealed class VideoFrame : IFrame
         bool usePool = size > 0 && size <= MaxPoolableBufferBytes;
 
         IntPtr ptr = IntPtr.Zero;
-        if (usePool && BufferPool.TryGetValue(size, out var bag))
+        if (usePool && BufferPool.TryGetValue(size, out var bucket) && bucket.Items.TryTake(out ptr))
         {
-            bag.TryTake(out ptr);
+            Interlocked.Decrement(ref bucket.Count);
         }
 
         if (ptr == IntPtr.Zero)
@@ -141,8 +148,9 @@ public sealed class VideoFrame : IFrame
     {
         foreach (var kvp in BufferPool)
         {
-            while (kvp.Value.TryTake(out var ptr))
+            while (kvp.Value.Items.TryTake(out var ptr))
             {
+                Interlocked.Decrement(ref kvp.Value.Count);
                 if (ptr != IntPtr.Zero) Marshal.FreeHGlobal(ptr);
             }
         }
@@ -193,11 +201,31 @@ public sealed class VideoFrame : IFrame
         {
             if (_returnToPool)
             {
-                var bag = BufferPool.GetOrAdd(BufferSize, _ => new ConcurrentBag<IntPtr>());
-                if (bag.Count < MaxPooledBuffersPerBucket)
+                if (!BufferPool.TryGetValue(BufferSize, out var bucket))
                 {
-                    bag.Add(ptr);
+                    if (Interlocked.Increment(ref _bucketCount) <= MaxBuckets)
+                    {
+                        var created = new PoolBucket();
+                        bucket = BufferPool.GetOrAdd(BufferSize, created);
+                        if (!ReferenceEquals(bucket, created))
+                        {
+                            Interlocked.Decrement(ref _bucketCount);
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.Decrement(ref _bucketCount);
+                    }
+                }
+
+                if (bucket != null && Interlocked.Increment(ref bucket.Count) <= MaxPooledBuffersPerBucket)
+                {
+                    bucket.Items.Add(ptr);
                     return;
+                }
+                if (bucket != null)
+                {
+                    Interlocked.Decrement(ref bucket.Count);
                 }
             }
             Marshal.FreeHGlobal(ptr);

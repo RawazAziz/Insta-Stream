@@ -53,6 +53,7 @@ public class SimulatedOutputDevice : IOutputDevice
     private volatile bool _disposed;
 
     public bool IsFullscreenActive { get; set; }
+    public bool IsMainWindowMinimized { get; set; }
 
     public int CurrentWidth => _width;
     public int CurrentHeight => _height;
@@ -134,6 +135,13 @@ public class SimulatedOutputDevice : IOutputDevice
             Interlocked.Increment(ref _framesDropped);
             DroppedFrames?.Invoke(this, 1);
             return Task.FromResult(false);
+        }
+
+        // Skip preview frame copies and DWM uploads while minimized (unless fullscreen monitor is active).
+        if (IsMainWindowMinimized && !IsFullscreenActive)
+        {
+            Interlocked.Increment(ref _framesOutput);
+            return Task.FromResult(true);
         }
 
         bool dropped = false;
@@ -327,7 +335,8 @@ public class SimulatedOutputDevice : IOutputDevice
             {
                 if (!dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished)
                 {
-                    dispatcher.Invoke(() => EnsurePreviewBitmap(width, height));
+                    // Avoid blocking the real-time playback thread on an occluded/throttled UI dispatcher.
+                    dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => EnsurePreviewBitmap(width, height)));
                 }
                 return;
             }

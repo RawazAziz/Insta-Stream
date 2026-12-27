@@ -9,6 +9,7 @@ using InstaStream.Core.Domain;
 using InstaStream.Core.Interfaces;
 using InstaStream.Data.Repositories;
 using InstaStream.Engine.Graphics;
+using InstaStream.Engine.Output;
 using InstaStream.Engine.Playback;
 using InstaStream.Engine.Scheduling;
 using InstaStream.Engine.Services;
@@ -485,5 +486,94 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
         public Task<bool> SeekAsync(TimeSpan position, CancellationToken cancellationToken = default) => Task.FromResult(true);
         public void Close() { }
         public void Dispose() { }
+    }
+
+    [Fact]
+    public void RealTimePriority_TimerWaitsAndCancels_AndBoostRestores()
+    {
+        RealTimePriority.DisableProcessPowerThrottling();
+
+        using (RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal))
+        {
+            Assert.Equal(ThreadPriority.AboveNormal, Thread.CurrentThread.Priority);
+        }
+
+        using var timer = RealTimePriority.CreateWaitTimer();
+        using var cts = new CancellationTokenSource(40);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        timer.Wait(TimeSpan.FromSeconds(5), cts.Token);
+        sw.Stop();
+        Assert.True(cts.IsCancellationRequested);
+        Assert.True(sw.ElapsedMilliseconds < 1000, $"Expected early cancel, waited {sw.ElapsedMilliseconds} ms.");
+    }
+
+    [Fact]
+    public void FramePools_TrimAndConvertPcm24AndPcm32Int()
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            using var vf = VideoFrame.AllocateBgra32(16 + i, 16, TimeSpan.Zero, TimeSpan.FromMilliseconds(40), clearBuffer: false);
+            Assert.NotEqual(IntPtr.Zero, vf.Data);
+        }
+        for (int i = 0; i < 10; i++)
+        {
+            using var af = AudioFrame.AllocateFloat32(48000, 2, 128 + i, TimeSpan.Zero, TimeSpan.FromMilliseconds(10), clearBuffer: false);
+            Assert.NotEqual(IntPtr.Zero, af.Data);
+        }
+        VideoFrame.TrimPool();
+        AudioFrame.TrimPool();
+
+        // 24-bit signed PCM: +0x400000 (+0.5) and -0x400000 (-0.5)
+        byte[] pcm24 = { 0x00, 0x00, 0x40, 0x00, 0x00, 0xC0 };
+        var ptr24 = Marshal.AllocHGlobal(pcm24.Length);
+        try
+        {
+            Marshal.Copy(pcm24, 0, ptr24, pcm24.Length);
+            using var af24 = AudioFrame.AllocateFloat32(48000, 2, 1, TimeSpan.Zero, TimeSpan.Zero, clearBuffer: true);
+            af24.CopyFromPcm24ToFloat(ptr24, pcm24.Length);
+            float[] out24 = new float[2];
+            Marshal.Copy(af24.Data, out24, 0, 2);
+            Assert.InRange(out24[0], 0.499f, 0.501f);
+            Assert.InRange(out24[1], -0.501f, -0.499f);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr24);
+        }
+
+        // 32-bit signed integer PCM: int.MaxValue / 2 (~0.5) and int.MinValue / 2 (-0.5)
+        int[] pcm32 = { 1073741824, -1073741824 };
+        var ptr32 = Marshal.AllocHGlobal(pcm32.Length * 4);
+        try
+        {
+            Marshal.Copy(pcm32, 0, ptr32, pcm32.Length);
+            using var af32 = AudioFrame.AllocateFloat32(48000, 2, 1, TimeSpan.Zero, TimeSpan.Zero, clearBuffer: true);
+            af32.CopyFromPcm32IntToFloat(ptr32, pcm32.Length * 4);
+            float[] out32 = new float[2];
+            Marshal.Copy(af32.Data, out32, 0, 2);
+            Assert.InRange(out32[0], 0.499f, 0.501f);
+            Assert.InRange(out32[1], -0.501f, -0.499f);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr32);
+        }
+    }
+
+    [Fact]
+    public async Task SimulatedOutputDevice_SkipsPreviewCopyWhenMinimizedWithoutFullscreen()
+    {
+        using var output = new SimulatedOutputDevice();
+        await output.StartAsync();
+        output.IsMainWindowMinimized = true;
+        output.IsFullscreenActive = false;
+
+        int previewEvents = 0;
+        output.PreviewBitmapChanged += (_, _) => Interlocked.Increment(ref previewEvents);
+
+        using var frame = VideoFrame.AllocateBgra32(1920, 1080, TimeSpan.Zero, TimeSpan.FromMilliseconds(40), clearBuffer: false);
+        Assert.True(await output.WriteFrameAsync(frame));
+        Assert.Equal(1, output.FramesOutput);
+        Assert.Equal(0, previewEvents);
     }
 }

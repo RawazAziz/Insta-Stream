@@ -13,8 +13,15 @@ namespace InstaStream.Engine.Playback;
 public sealed class AudioFrame : IAudioFrame
 {
     private const int MaxPooledBuffersPerBucket = 16;
+    private const int MaxBuckets = 8;
     private const int MaxPoolableBufferBytes = 1024 * 1024;
-    private static readonly ConcurrentDictionary<int, ConcurrentBag<IntPtr>> BufferPool = new();
+    private sealed class PoolBucket
+    {
+        public readonly ConcurrentBag<IntPtr> Items = new();
+        public int Count;
+    }
+    private static readonly ConcurrentDictionary<int, PoolBucket> BufferPool = new();
+    private static int _bucketCount;
 
     private IntPtr _data;
     private int _disposed;
@@ -107,9 +114,9 @@ public sealed class AudioFrame : IAudioFrame
         int byteSize = checked(Math.Max(4, samples * channels * 4));
         bool usePool = byteSize <= MaxPoolableBufferBytes;
         IntPtr ptr = IntPtr.Zero;
-        if (usePool && BufferPool.TryGetValue(byteSize, out var bag))
+        if (usePool && BufferPool.TryGetValue(byteSize, out var bucket) && bucket.Items.TryTake(out ptr))
         {
-            bag.TryTake(out ptr);
+            Interlocked.Decrement(ref bucket.Count);
         }
         if (ptr == IntPtr.Zero)
         {
@@ -133,6 +140,21 @@ public sealed class AudioFrame : IAudioFrame
         }
     }
 
+    /// <summary>
+    /// Releases pooled unmanaged audio buffers back to the OS.
+    /// </summary>
+    public static void TrimPool()
+    {
+        foreach (var kvp in BufferPool)
+        {
+            while (kvp.Value.Items.TryTake(out var ptr))
+            {
+                Interlocked.Decrement(ref kvp.Value.Count);
+                if (ptr != IntPtr.Zero) Marshal.FreeHGlobal(ptr);
+            }
+        }
+    }
+
     public unsafe void CopyFromFloat(IntPtr srcPtr, int byteCount)
     {
         ThrowIfDisposed();
@@ -151,6 +173,41 @@ public sealed class AudioFrame : IAudioFrame
         short* pSrc = (short*)srcPtr;
         float* pDst = (float*)_data;
         const float scale = 1.0f / 32768.0f;
+        for (int i = 0; i < count; i++)
+        {
+            pDst[i] = pSrc[i] * scale;
+        }
+    }
+
+    public unsafe void CopyFromPcm24ToFloat(IntPtr srcPtr, int srcByteCount)
+    {
+        ThrowIfDisposed();
+        if (srcPtr == IntPtr.Zero || srcByteCount <= 0) return;
+        int srcSamples = srcByteCount / 3;
+        int dstSamples = ByteSize / 4;
+        int count = Math.Min(srcSamples, dstSamples);
+        byte* pSrc = (byte*)srcPtr;
+        float* pDst = (float*)_data;
+        const float scale = 1.0f / 8388608.0f;
+        for (int i = 0; i < count; i++)
+        {
+            int idx = i * 3;
+            int val = (pSrc[idx] | (pSrc[idx + 1] << 8) | (pSrc[idx + 2] << 16));
+            if ((val & 0x00800000) != 0) val |= unchecked((int)0xFF000000);
+            pDst[i] = val * scale;
+        }
+    }
+
+    public unsafe void CopyFromPcm32IntToFloat(IntPtr srcPtr, int srcByteCount)
+    {
+        ThrowIfDisposed();
+        if (srcPtr == IntPtr.Zero || srcByteCount <= 0) return;
+        int srcSamples = srcByteCount / 4;
+        int dstSamples = ByteSize / 4;
+        int count = Math.Min(srcSamples, dstSamples);
+        int* pSrc = (int*)srcPtr;
+        float* pDst = (float*)_data;
+        const float scale = 1.0f / 2147483648.0f;
         for (int i = 0; i < count; i++)
         {
             pDst[i] = pSrc[i] * scale;
@@ -231,11 +288,31 @@ public sealed class AudioFrame : IAudioFrame
         {
             if (_returnToPool)
             {
-                var bag = BufferPool.GetOrAdd(ByteSize, _ => new ConcurrentBag<IntPtr>());
-                if (bag.Count < MaxPooledBuffersPerBucket)
+                if (!BufferPool.TryGetValue(ByteSize, out var bucket))
                 {
-                    bag.Add(ptr);
+                    if (Interlocked.Increment(ref _bucketCount) <= MaxBuckets)
+                    {
+                        var created = new PoolBucket();
+                        bucket = BufferPool.GetOrAdd(ByteSize, created);
+                        if (!ReferenceEquals(bucket, created))
+                        {
+                            Interlocked.Decrement(ref _bucketCount);
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.Decrement(ref _bucketCount);
+                    }
+                }
+
+                if (bucket != null && Interlocked.Increment(ref bucket.Count) <= MaxPooledBuffersPerBucket)
+                {
+                    bucket.Items.Add(ptr);
                     return;
+                }
+                if (bucket != null)
+                {
+                    Interlocked.Decrement(ref bucket.Count);
                 }
             }
             Marshal.FreeHGlobal(ptr);

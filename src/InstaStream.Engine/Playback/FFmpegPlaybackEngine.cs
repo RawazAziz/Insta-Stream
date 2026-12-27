@@ -487,12 +487,37 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 _clipPlaybackStartUtc = DateTime.UtcNow;
                 _clipLogged = false;
             }
-            _playbackTask = Task.Run(() => PlaybackLoop(token, generation), token);
+            _playbackTask = StartDedicatedPlaybackThread(token, generation);
         }
 
         await ApplyClipCgTemplateIfSetAsync().ConfigureAwait(false);
         ClipStarted?.Invoke(this, _currentItem!);
         return true;
+    }
+
+    private Task StartDedicatedPlaybackThread(CancellationToken token, long generation)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var boost = RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
+                PlaybackLoop(token, generation).GetAwaiter().GetResult();
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "InstaStream-Playback"
+        };
+        thread.SetApartmentState(ApartmentState.MTA);
+        thread.Start();
+        return tcs.Task;
     }
 
     public Task PauseAsync() => RunSerializedAsync(PauseCoreAsync);
@@ -581,6 +606,9 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         {
             ClipEnded?.Invoke(this, endedItem);
         }
+
+        VideoFrame.TrimPool();
+        AudioFrame.TrimPool();
     }
 
     public Task NextAsync() => RunSerializedAsync(NextCoreAsync);
@@ -592,7 +620,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         if (previousItem != null && !_clipLogged)
         {
-            await LogClipCompletionAsync(previousItem, PlaybackState.Stopped).ConfigureAwait(false);
+            _ = LogClipCompletionAsync(previousItem, PlaybackState.Stopped);
         }
 
         // Capture last rendered frame as dissolve outgoing frame if next item uses Dissolve
@@ -673,6 +701,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         _currentItemIndex = prevIndex;
         _currentPlaylistItem = items[prevIndex];
+        (_audioOutput as NAudioOutput)?.ClearBuffer();
+        (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
         if (await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
         {
             await PlayCoreAsync().ConfigureAwait(false);
@@ -776,11 +806,13 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             await StopLoopOnlyAsync().ConfigureAwait(false);
             if (_currentItem != null && !_clipLogged)
             {
-                await LogClipCompletionAsync(_currentItem, PlaybackState.Stopped).ConfigureAwait(false);
+                _ = LogClipCompletionAsync(_currentItem, PlaybackState.Stopped);
             }
             CaptureDissolveSnapshotFromLast();
             _currentItemIndex = index;
             _currentPlaylistItem = items[index];
+            (_audioOutput as NAudioOutput)?.ClearBuffer();
+            (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
             if (await LoadItemCoreAsync(_currentPlaylistItem.MediaItem).ConfigureAwait(false))
             {
                 await PlayCoreAsync().ConfigureAwait(false);
@@ -827,6 +859,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         bool reachedOutOrEos = false;
         string? errorMsg = null;
         bool highResTimerActive = false;
+        using var waitTimer = RealTimePriority.CreateWaitTimer();
         int consecutiveVideoSkips = 0;
         bool hasPtsAnchor = false;
         TimeSpan anchorPts = TimeSpan.Zero;
@@ -871,8 +904,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                     break;
                 }
 
-                // Trigger gapless pre-warm of next clip when <= 1.5s remain
-                if (!_preloadRequested && effectiveEnd > TimeSpan.Zero && (effectiveEnd - _position) <= TimeSpan.FromSeconds(1.5))
+                // Trigger gapless pre-warm of next clip when <= 1.5s remain (skip for short stingers < 3s)
+                if (!_preloadRequested && effectiveEnd >= TimeSpan.FromSeconds(3) && (effectiveEnd - _position) <= TimeSpan.FromSeconds(1.5))
                 {
                     _preloadRequested = true;
                     _ = Task.Run(PreloadNextItemAsync);
@@ -1038,7 +1071,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                     var sleep = nextTargetElapsed - now;
                     if (sleep > TimeSpan.FromMilliseconds(1))
                     {
-                        await Task.Delay(sleep, token).ConfigureAwait(false);
+                        waitTimer.Wait(sleep, token);
                     }
                 }
             }
@@ -1096,11 +1129,11 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 {
                     if (errorMsg != null)
                     {
-                        await LogClipCompletionAsync(finishedItem, PlaybackState.Error, errorMsg).ConfigureAwait(false);
+                        _ = LogClipCompletionAsync(finishedItem, PlaybackState.Error, errorMsg);
                     }
                     else if (reachedOutOrEos)
                     {
-                        await LogClipCompletionAsync(finishedItem, PlaybackState.Stopped).ConfigureAwait(false);
+                        _ = LogClipCompletionAsync(finishedItem, PlaybackState.Stopped);
                     }
                 }
 

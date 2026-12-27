@@ -84,7 +84,14 @@ public partial class MainWindow : Window
         {
             _wiredVm.FollowOnAirRequested += OnFollowOnAirRequested;
             _wiredVm.PlaylistSearchMatched += OnPlaylistSearchMatched;
+            _wiredVm.SetMainWindowMinimized(WindowState == WindowState.Minimized);
         }
+    }
+
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        _wiredVm?.SetMainWindowMinimized(WindowState == WindowState.Minimized);
     }
 
     private void OnPlaylistSearchMatched(object? sender, PlaylistItemViewModel itemVm)

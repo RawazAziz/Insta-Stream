@@ -1045,6 +1045,14 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    public void SetMainWindowMinimized(bool isMinimized)
+    {
+        if (_outputDevice != null)
+        {
+            _outputDevice.IsMainWindowMinimized = isMinimized;
+        }
+    }
+
     partial void OnIsFullscreenOutputActiveChanged(bool value)
     {
         if (_outputDevice != null)

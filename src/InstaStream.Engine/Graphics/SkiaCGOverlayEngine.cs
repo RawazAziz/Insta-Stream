@@ -79,6 +79,11 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
     private string? _cachedTickerFormatted;
     private float _cachedTickerAdvance;
     private int _cachedTickerCanvasHeight;
+    private long _cachedClockSecond = -1;
+    private string? _cachedClockFormat;
+    private string _cachedClockText = "";
+    private float _cachedClockWidth;
+    private float _cachedClockCanvasHeight;
 
     public event EventHandler<CGElement>? ElementAdded;
     public event EventHandler<CGElement>? ElementRemoved;
@@ -1231,20 +1236,31 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             // 2. Live Broadcast Clock Pill
             if (IsClockEnabled)
             {
-                string timeText;
-                try { timeText = DateTime.Now.ToString(string.IsNullOrWhiteSpace(ClockFormat) ? "HH:mm:ss" : ClockFormat); }
-                catch { timeText = DateTime.Now.ToString("HH:mm:ss"); }
+                var wallNow = DateTime.Now;
+                long currentSecond = wallNow.Ticks / TimeSpan.TicksPerSecond;
+                string fmt = string.IsNullOrWhiteSpace(ClockFormat) ? "HH:mm:ss" : ClockFormat;
+                if (currentSecond != _cachedClockSecond || fmt != _cachedClockFormat || h != _cachedClockCanvasHeight)
+                {
+                    string timeText;
+                    try { timeText = wallNow.ToString(fmt); }
+                    catch { timeText = wallNow.ToString("HH:mm:ss"); }
 
-                float textW = _clockFont!.MeasureText(timeText);
+                    _cachedClockSecond = currentSecond;
+                    _cachedClockFormat = fmt;
+                    _cachedClockText = timeText;
+                    _cachedClockWidth = _clockFont!.MeasureText(timeText);
+                    _cachedClockCanvasHeight = h;
+                }
+
                 float padX = h * 0.018f;
-                float boxW = textW + padX * 2f;
+                float boxW = _cachedClockWidth + padX * 2f;
                 float boxH = h * 0.052f;
                 float boxX = LogoEnabledConflictLeft() ? w - safeMarginX - boxW : safeMarginX;
                 float boxY = safeMarginY;
 
                 canvas.DrawRoundRect(SKRect.Create(boxX, boxY, boxW, boxH), 6, 6, _darkPillPaint!);
                 canvas.DrawRoundRect(SKRect.Create(boxX, boxY, 5, boxH), 3, 3, _redAccentPaint!);
-                canvas.DrawText(timeText, boxX + padX + 2, boxY + boxH * 0.68f, _clockFont, _whitePaint!);
+                canvas.DrawText(_cachedClockText, boxX + padX + 2, boxY + boxH * 0.68f, _clockFont!, _whitePaint!);
             }
 
             // 3. Lower-Third Title + Subtitle Banner

@@ -579,6 +579,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     private unsafe void VideoWorkerLoop()
     {
+        using var boost = InstaStream.Engine.Playback.RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
         while (_workersRunning)
         {
             _videoSignal.WaitOne(100);
@@ -647,6 +648,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     private void AudioWorkerLoop()
     {
+        using var boost = InstaStream.Engine.Playback.RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
         while (_workersRunning)
         {
             _audioSignal.WaitOne(100);

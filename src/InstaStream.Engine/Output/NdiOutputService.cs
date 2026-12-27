@@ -584,6 +584,7 @@ public sealed class NdiOutputService : INdiOutputService
 
     private void VideoWorkerLoop()
     {
+        using var boost = InstaStream.Engine.Playback.RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
         while (_videoWorkerRunning)
         {
             _videoSignal.WaitOne(100);

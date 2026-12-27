@@ -2,18 +2,20 @@ using System;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using InstaStream.Core.Interfaces;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 namespace InstaStream.Engine.Output;
 
 /// <summary>
-/// Real Windows audio output built on NAudio WaveOutEvent using 32-bit IEEE float PCM buffers.
-/// Handles volume, mute, immediate buffer flushing on pause/stop/seek, and graceful headless degradation.
+/// Real Windows audio output using WASAPI shared event-driven mode (MMCSS-backed, immune to
+/// window minimize/occlusion throttling) with automatic fallback to WaveOutEvent.
+/// Handles 32-bit IEEE float PCM buffers, volume, mute, and immediate flushing on pause/stop/seek.
 /// </summary>
 public sealed class NAudioOutput : IAudioOutput
 {
     private readonly object _lock = new();
-    private WaveOutEvent? _waveOut;
+    private IWavePlayer? _player;
     private BufferedWaveProvider? _buffer;
     private byte[]? _scaledBytes;
     private float[]? _sampleScratch;
@@ -56,7 +58,7 @@ public sealed class NAudioOutput : IAudioOutput
             if (sampleRate <= 0) sampleRate = 48000;
             if (channels <= 0) channels = 2;
 
-            if (_waveOut != null && _sampleRate == sampleRate && _channels == channels)
+            if (_player != null && _sampleRate == sampleRate && _channels == channels)
             {
                 return Task.FromResult(IsAvailable);
             }
@@ -65,6 +67,33 @@ public sealed class NAudioOutput : IAudioOutput
 
             try
             {
+                var format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
+                var buffer = new BufferedWaveProvider(format)
+                {
+                    BufferDuration = TimeSpan.FromMilliseconds(1200),
+                    DiscardOnBufferOverflow = true,
+                    ReadFully = true
+                };
+
+                // Prefer WASAPI shared event-driven mode: Windows Audio Engine pulls on an MMCSS thread
+                // and handles sample-rate conversion cleanly even when the console is minimized or occluded.
+                try
+                {
+                    var wasapi = new WasapiOut(AudioClientShareMode.Shared, useEventSync: true, latency: 100);
+                    wasapi.Init(buffer);
+                    _player = wasapi;
+                    _buffer = buffer;
+                    _sampleRate = sampleRate;
+                    _channels = channels;
+                    IsAvailable = true;
+                    StatusMessage = $"Audio: WASAPI ({sampleRate} Hz, {channels}ch)";
+                    return Task.FromResult(true);
+                }
+                catch
+                {
+                    // Fall back to legacy WaveOutEvent if WASAPI endpoint is unavailable or rejects init.
+                }
+
                 if (WaveOut.DeviceCount <= 0)
                 {
                     _lastNoDeviceCheckUtc = DateTime.UtcNow;
@@ -73,21 +102,15 @@ public sealed class NAudioOutput : IAudioOutput
                     return Task.FromResult(false);
                 }
 
-                var format = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
-                _buffer = new BufferedWaveProvider(format)
+                var waveOut = new WaveOutEvent
                 {
-                    BufferDuration = TimeSpan.FromMilliseconds(1200),
-                    DiscardOnBufferOverflow = true,
-                    ReadFully = true
-                };
-
-                _waveOut = new WaveOutEvent
-                {
-                    DesiredLatency = 120,
+                    DesiredLatency = 160,
                     NumberOfBuffers = 4
                 };
-                _waveOut.Init(_buffer);
+                waveOut.Init(buffer);
 
+                _player = waveOut;
+                _buffer = buffer;
                 _sampleRate = sampleRate;
                 _channels = channels;
                 IsAvailable = true;
@@ -109,11 +132,11 @@ public sealed class NAudioOutput : IAudioOutput
         lock (_lock)
         {
             _isStarted = true;
-            if (!_disposed && _waveOut != null && IsAvailable)
+            if (!_disposed && _player != null && IsAvailable)
             {
-                if (_waveOut.PlaybackState != PlaybackState.Playing)
+                if (_player.PlaybackState != PlaybackState.Playing)
                 {
-                    _waveOut.Play();
+                    _player.Play();
                 }
             }
         }
@@ -126,9 +149,9 @@ public sealed class NAudioOutput : IAudioOutput
         {
             _isStarted = false;
             _buffer?.ClearBuffer();
-            if (_waveOut != null && _waveOut.PlaybackState != PlaybackState.Stopped)
+            if (_player != null && _player.PlaybackState != PlaybackState.Stopped)
             {
-                try { _waveOut.Stop(); } catch { }
+                try { _player.Stop(); } catch { }
             }
         }
         return Task.CompletedTask;
@@ -147,9 +170,9 @@ public sealed class NAudioOutput : IAudioOutput
         if (_disposed || !_isStarted || frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0)
             return;
 
-        if (_waveOut == null || _sampleRate != frame.SampleRate || _channels != frame.Channels)
+        if (_player == null || _sampleRate != frame.SampleRate || _channels != frame.Channels)
         {
-            if (_waveOut == null && (DateTime.UtcNow - _lastNoDeviceCheckUtc) < TimeSpan.FromSeconds(5))
+            if (_player == null && (DateTime.UtcNow - _lastNoDeviceCheckUtc) < TimeSpan.FromSeconds(5))
                 return;
 
             await InitializeAsync(frame.SampleRate, frame.Channels).ConfigureAwait(false);
@@ -157,12 +180,12 @@ public sealed class NAudioOutput : IAudioOutput
 
         lock (_lock)
         {
-            if (_disposed || !_isStarted || _buffer == null || _waveOut == null || !IsAvailable)
+            if (_disposed || !_isStarted || _buffer == null || _player == null || !IsAvailable)
                 return;
 
-            if (_waveOut.PlaybackState != PlaybackState.Playing)
+            if (_player.PlaybackState != PlaybackState.Playing)
             {
-                _waveOut.Play();
+                _player.Play();
             }
 
             int totalFloats = frame.Samples * frame.Channels;
@@ -195,11 +218,11 @@ public sealed class NAudioOutput : IAudioOutput
 
     private void ReleaseDeviceUnsafe()
     {
-        if (_waveOut != null)
+        if (_player != null)
         {
-            try { _waveOut.Stop(); } catch { }
-            try { _waveOut.Dispose(); } catch { }
-            _waveOut = null;
+            try { _player.Stop(); } catch { }
+            try { _player.Dispose(); } catch { }
+            _player = null;
         }
         _buffer = null;
         _sampleRate = 0;
