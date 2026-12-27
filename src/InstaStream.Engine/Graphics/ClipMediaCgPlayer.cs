@@ -109,6 +109,7 @@ public sealed class ClipMediaCgPlayer : IDisposable
 
             Process? proc = null;
             long framesDecodedInPass = 0;
+            long pacingFrames = 0;
 
             try
             {
@@ -170,11 +171,18 @@ public sealed class ClipMediaCgPlayer : IDisposable
                     PublishWriteBuffer(wIdx, minY, maxY);
 
                     framesDecodedInPass++;
-                    double targetMs = framesDecodedInPass * frameMs;
+                    pacingFrames++;
+                    double targetMs = pacingFrames * frameMs;
                     double sleepMs = targetMs - clock.Elapsed.TotalMilliseconds;
                     if (sleepMs > 2.0)
                     {
                         await Task.Delay((int)Math.Min(sleepMs, 100.0), ct).ConfigureAwait(false);
+                    }
+                    else if (sleepMs < -250.0)
+                    {
+                        // Re-anchor only the sleep timer so a brief stall never bursts CPU to catch up.
+                        clock.Restart();
+                        pacingFrames = 0;
                     }
                 }
             }
@@ -237,6 +245,7 @@ public sealed class ClipMediaCgPlayer : IDisposable
                 var frameIntervalMs = 1000.0 / _frameRate;
                 var clock = Stopwatch.StartNew();
                 long framesInPass = 0;
+                long pacingFrames = 0;
 
                 while (!ct.IsCancellationRequested)
                 {
@@ -251,12 +260,18 @@ public sealed class ClipMediaCgPlayer : IDisposable
                     ComputeActiveRowBounds(dst, _width, _height, _rowMinX[wIdx], _rowMaxX[wIdx], out int minY, out int maxY);
                     PublishWriteBuffer(wIdx, minY, maxY);
                     framesInPass++;
+                    pacingFrames++;
 
-                    double targetMs = framesInPass * frameIntervalMs;
+                    double targetMs = pacingFrames * frameIntervalMs;
                     double sleepMs = targetMs - clock.Elapsed.TotalMilliseconds;
                     if (sleepMs > 2.0)
                     {
                         await Task.Delay((int)Math.Min(sleepMs, 100.0), ct).ConfigureAwait(false);
+                    }
+                    else if (sleepMs < -250.0)
+                    {
+                        clock.Restart();
+                        pacingFrames = 0;
                     }
                 }
 

@@ -744,7 +744,7 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
                             using var overlaySurf = SKSurface.Create(outInfo, output.Data, output.Stride);
                             if (overlaySurf != null)
                             {
-                                DrawBroadcastOverlaysLocked(overlaySurf.Canvas, canvasW, canvasH);
+                                DrawBroadcastOverlaysLocked(overlaySurf.Canvas, canvasW, canvasH, skipLogo: hasLogo);
                                 overlaySurf.Canvas.Flush();
                             }
                         }
@@ -1299,7 +1299,7 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
         _drawFramePaint?.Dispose(); _drawFramePaint = null;
     }
 
-    private void DrawBroadcastOverlaysLocked(SKCanvas canvas, int canvasW, int canvasH)
+    private void DrawBroadcastOverlaysLocked(SKCanvas canvas, int canvasW, int canvasH, bool skipLogo = false)
     {
         var now = DateTime.UtcNow;
         var dt = Math.Clamp((now - _lastTickUtc).TotalSeconds, 0.0, 0.25);
@@ -1314,7 +1314,7 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
             float safeMarginY = h * 0.04f;
 
             // 1. Station Logo / Bug (pre-scaled once to target canvas dimensions)
-            if (IsLogoEnabled && _logoImage != null)
+            if (!skipLogo && IsLogoEnabled && _logoImage != null)
             {
                 EnsureScaledLogoLocked(intH);
                 int targetW = _scaledLogoW;

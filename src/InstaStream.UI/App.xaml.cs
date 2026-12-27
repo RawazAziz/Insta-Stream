@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using Microsoft.AspNetCore.Builder;
@@ -31,10 +32,26 @@ public partial class App : Application
     private int _webRemotePort = 5080;
     private string _webRemoteApiKey = string.Empty;
     private bool _exceptionHandlersRegistered;
+    private Mutex? _singleInstanceMutex;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // Prevent a second instance from opening and doubling audio output.
+        _singleInstanceMutex = new Mutex(true, @"Local\InstaStream.Playout.SingleInstance", out bool isFirstInstance);
+        if (!isFirstInstance)
+        {
+            _singleInstanceMutex.Dispose();
+            _singleInstanceMutex = null;
+            MessageBox.Show(
+                "Insta Stream is already running.\n\nCheck the taskbar or Task Manager so two copies do not duplicate audio.",
+                "Insta Stream Already Running",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            Shutdown(0);
+            return;
+        }
+
         RegisterGlobalExceptionHandlers();
         RealTimePriority.DisableProcessPowerThrottling();
         AppLog.Info("App", "Insta Stream starting up.");
@@ -503,6 +520,10 @@ public partial class App : Application
         {
             // Ensure shutdown never hangs on exit timeout
         }
+
+        try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+        _singleInstanceMutex?.Dispose();
+        _singleInstanceMutex = null;
 
         base.OnExit(e);
     }

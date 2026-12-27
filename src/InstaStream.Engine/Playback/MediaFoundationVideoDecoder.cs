@@ -50,6 +50,11 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
     public MediaMetadata? LastOpenedMetadata { get; private set; }
 
     /// <summary>
+    /// Disabled by default (matching v1.0.5/v1.0.6) to avoid DXVA GPU-to-CPU RGB32 readback stalls on some drivers.
+    /// </summary>
+    public bool EnableHardwareTransforms { get; set; } = false;
+
+    /// <summary>
     /// 0-based audio stream track index (-1 = Auto/First audio stream).
     /// </summary>
     public int PreferredAudioTrackIndex { get; set; } = -1;
@@ -275,7 +280,7 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                         {
                             var guidVideoProc = MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING;
                             attributes.SetUINT32(ref guidVideoProc, 1);
-                            if (!isCamera)
+                            if (!isCamera && EnableHardwareTransforms)
                             {
                                 var guidHw = MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS;
                                 attributes.SetUINT32(ref guidHw, 1);

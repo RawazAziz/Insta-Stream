@@ -288,6 +288,13 @@ public sealed class NdiOutputService : INdiOutputService
             if (_disposed || !_isEnabled || _senderHandle == IntPtr.Zero || _fnSendVideoV2 == null)
                 return;
 
+            // Drop any queued video frame so the worker cannot overwrite this black frame milliseconds later.
+            lock (_videoStageLock)
+            {
+                _videoHasPending = false;
+                _videoReadySlot = -1;
+            }
+
             if (width <= 0) width = 1920;
             if (height <= 0) height = 1080;
 

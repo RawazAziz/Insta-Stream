@@ -663,6 +663,80 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
         await audio.StopAsync();
     }
 
+    [Fact]
+    public async Task FFmpegPlaybackEngine_ReanchorsOnLargePtsJump_WithoutStalling()
+    {
+        var factory = new PtsJumpDecoderFactory();
+        var outDev = new SlowOutputStub(delayMs: 0);
+        using var engine = new FFmpegPlaybackEngine(outputDevice: outDev, decoderFactory: factory);
+
+        var playlist = new Playlist
+        {
+            Name = "PtsJump",
+            AutoPlayNext = false,
+            Items =
+            {
+                new PlaylistItem
+                {
+                    Order = 0,
+                    MediaItem = new MediaItem
+                    {
+                        Id = Guid.NewGuid(),
+                        Name = "JumpClip",
+                        FilePath = "jump.stub",
+                        MediaType = MediaType.Video,
+                        Duration = TimeSpan.FromSeconds(10),
+                        FrameRate = 25.0
+                    }
+                }
+            }
+        };
+
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PlaylistCompleted += (_, _) => done.TrySetResult();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(await engine.LoadPlaylistAsync(playlist));
+        Assert.True(await engine.PlayAsync());
+        var finished = await Task.WhenAny(done.Task, Task.Delay(2500));
+        sw.Stop();
+        await engine.StopAsync();
+
+        Assert.Same(done.Task, finished);
+        // 5 frames * 40ms with a +5s PTS jump between frame 2 and 3 must finish near ~200ms, not wait 5s.
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected PTS jump re-anchor, took {sw.ElapsedMilliseconds} ms.");
+        Assert.Equal(5, outDev.FramesWritten);
+    }
+
+    private sealed class PtsJumpDecoderFactory : IMediaDecoderFactory
+    {
+        public IMediaDecoder CreateDecoder(string filePath) => new PtsJumpDecoder();
+    }
+
+    private sealed class PtsJumpDecoder : IMediaDecoder
+    {
+        private static readonly long[] PtsMs = { 0, 40, 5040, 5080, 5120 };
+        private int _idx;
+        public bool HasVideo => true;
+        public bool HasAudio => false;
+        public TimeSpan Duration => TimeSpan.FromSeconds(10);
+        public TimeSpan Position => TimeSpan.Zero;
+        public bool IsEndOfStream => _idx > PtsMs.Length;
+        public bool CanHandle(string filePath) => true;
+        public Task<MediaMetadata> ReadMetadataAsync(string filePath) =>
+            Task.FromResult(new MediaMetadata(Duration, 160, 90, 25.0, "Stub", null, 1024));
+        public Task<bool> OpenAsync(string filePath, CancellationToken cancellationToken = default) { _idx = 0; return Task.FromResult(true); }
+        public Task<IFrame?> ReadNextFrameAsync(CancellationToken cancellationToken = default)
+        {
+            if (_idx >= PtsMs.Length) { _idx = PtsMs.Length + 1; return Task.FromResult<IFrame?>(null); }
+            var f = VideoFrame.AllocateBgra32(160, 90, TimeSpan.FromMilliseconds(PtsMs[_idx++]), TimeSpan.FromMilliseconds(40), _idx, clearBuffer: false);
+            return Task.FromResult<IFrame?>(f);
+        }
+        public Task<bool> SeekAsync(TimeSpan position, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public void Close() { }
+        public void Dispose() { }
+    }
+
     private sealed class SeekableAvDecoderFactory : IMediaDecoderFactory
     {
         public IMediaDecoder CreateDecoder(string filePath) => new SeekableAvDecoder();

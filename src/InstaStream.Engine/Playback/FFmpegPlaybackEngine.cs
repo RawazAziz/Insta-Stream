@@ -87,6 +87,7 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
     private TimeSpan _duration = TimeSpan.Zero;
     private double _smoothedLeftPeak = 0.0;
     private double _smoothedRightPeak = 0.0;
+    private DateTime _lastSlowFrameLogUtc = DateTime.MinValue;
     private readonly TimeSpan _defaultFrameInterval = TimeSpan.FromMilliseconds(40); // 25 fps
 
     [DllImport("winmm.dll")]
@@ -947,7 +948,15 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
                 if (_currentDecoder.HasVideo)
                 {
+                    var decodeStart = stopwatch.Elapsed;
                     var frame = await _currentDecoder.ReadNextFrameAsync(token).ConfigureAwait(false);
+                    var decodeMs = (stopwatch.Elapsed - decodeStart).TotalMilliseconds;
+                    if (decodeMs > 45.0 && (DateTime.UtcNow - _lastSlowFrameLogUtc) >= TimeSpan.FromSeconds(5))
+                    {
+                        _lastSlowFrameLogUtc = DateTime.UtcNow;
+                        AppLog.Warn("PlaybackPerf",
+                            $"Slow decode {decodeMs:F0}ms for '{item.Name}' ({item.Width}x{item.Height}@{item.FrameRate:0.##}, {item.VideoCodec}).");
+                    }
                     if (frame == null || _currentDecoder.IsEndOfStream)
                     {
                         if (LoopClip && await _currentDecoder.SeekAsync(item.InPoint, token).ConfigureAwait(false))
@@ -982,11 +991,15 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                         bool isFileWithDuration = effectiveEnd > TimeSpan.Zero;
                         if (isFileWithDuration)
                         {
-                            if (!hasPtsAnchor || frame.Timestamp < anchorPts)
+                            var ptsDelta = lastVideoPts != TimeSpan.MinValue ? frame.Timestamp - lastVideoPts : TimeSpan.Zero;
+                            bool ptsJump = hasPtsAnchor && lastVideoPts != TimeSpan.MinValue &&
+                                           (ptsDelta < TimeSpan.Zero || ptsDelta > TimeSpan.FromTicks(stepInterval.Ticks * 4));
+                            if (!hasPtsAnchor || frame.Timestamp < anchorPts || ptsJump)
                             {
+                                // Re-anchor cleanly on start or erratic/VFR PTS jumps so clips don't rush or freeze.
                                 anchorPts = frame.Timestamp;
                                 anchorWall = stopwatch.Elapsed;
-                                nextTargetElapsed = anchorWall;
+                                nextTargetElapsed = ptsJump ? anchorWall + pacedInterval : anchorWall;
                                 hasPtsAnchor = true;
                             }
                             else if (frame.Timestamp > lastVideoPts)
@@ -1019,8 +1032,17 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
                         if (_currentDecoder.HasAudio)
                         {
-                            // Keep a healthy 300 ms audio cushion ahead of video so short render/decode hiccups never stutter
-                            await PumpAudioUntilAsync(_position + TimeSpan.FromMilliseconds(300), token).ConfigureAwait(false);
+                            // Keep a healthy 300 ms cushion; top up ahead if a 45+ min clip's audio crystal runs faster than QPC.
+                            var audioTarget = _position + TimeSpan.FromMilliseconds(300);
+                            if (_position > TimeSpan.FromMilliseconds(200) &&
+                                _audioOutput is NAudioOutput localAudio &&
+                                localAudio.IsAvailable &&
+                                localAudio.BufferedDuration < TimeSpan.FromMilliseconds(160))
+                            {
+                                var topUp = _lastAudioPosition + TimeSpan.FromMilliseconds(120);
+                                if (topUp > audioTarget) audioTarget = topUp;
+                            }
+                            await PumpAudioUntilAsync(audioTarget, token).ConfigureAwait(false);
                         }
                         else
                         {
@@ -1029,8 +1051,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
                         var lag = stopwatch.Elapsed - nextTargetElapsed;
                         if (lag > stepInterval &&
-                            lag <= TimeSpan.FromSeconds(2) &&
-                            consecutiveVideoSkips < 6 &&
+                            lag <= TimeSpan.FromMilliseconds(350) &&
+                            consecutiveVideoSkips < 1 &&
                             remaining > TimeSpan.FromMilliseconds(120) &&
                             !useDissolve)
                         {
@@ -1090,9 +1112,16 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 }
 
                 var now = stopwatch.Elapsed;
-                if (now > nextTargetElapsed + TimeSpan.FromSeconds(2))
+                if (now > nextTargetElapsed + TimeSpan.FromMilliseconds(350))
                 {
-                    // Re-anchor only after a major stall (OS sleep/hibernate) so ordinary hiccups catch up instead of running slow
+                    // Re-anchor promptly after stalls > 350ms so video resumes smoothly at 1x instead of speeding.
+                    if ((DateTime.UtcNow - _lastSlowFrameLogUtc) >= TimeSpan.FromSeconds(5))
+                    {
+                        _lastSlowFrameLogUtc = DateTime.UtcNow;
+                        var stallMs = (now - nextTargetElapsed).TotalMilliseconds;
+                        AppLog.Warn("PlaybackPerf",
+                            $"Re-anchored after {stallMs:F0}ms lag on '{_currentItem?.Name}' ({_currentItem?.Width}x{_currentItem?.Height}@{_currentItem?.FrameRate:0.##}).");
+                    }
                     anchorPts = _position;
                     anchorWall = now;
                     nextTargetElapsed = now;
@@ -1320,8 +1349,10 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 await _outputDevice.WriteFrameAsync(finalFrame).ConfigureAwait(false);
             }
 
-            _ndiOutput?.SendVideoFrame(finalFrame, clipFps, _cgEngine?.IsInterlaced ?? false);
-            _deckLinkOutput?.SendVideoFrame(finalFrame, clipFps, _cgEngine?.IsInterlaced ?? false);
+            // Keep NDI/DeckLink locked to the active channel frame rate (e.g. 25.0 fps for 1080i50) instead of switching per clip.
+            double outputFps = _cgEngine?.CanvasFrameRate > 0 ? _cgEngine.CanvasFrameRate : clipFps;
+            _ndiOutput?.SendVideoFrame(finalFrame, outputFps, _cgEngine?.IsInterlaced ?? false);
+            _deckLinkOutput?.SendVideoFrame(finalFrame, outputFps, _cgEngine?.IsInterlaced ?? false);
         }
         finally
         {
