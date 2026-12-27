@@ -20,6 +20,7 @@ public sealed class AppPreferences
     public bool FollowOnAirRow { get; set; } = true;
     public bool DeckLinkOutputEnabled { get; set; } = false;
     public int DeckLinkDeviceIndex { get; set; } = 0;
+    public bool AutoOptimizeHeavyClips { get; set; } = true;
     public Dictionary<string, double> RundownColumnWidths { get; set; } = new();
     public Dictionary<string, int> RundownColumnDisplayIndices { get; set; } = new();
 }

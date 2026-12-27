@@ -785,4 +785,51 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
         public void Close() { }
         public void Dispose() { }
     }
+
+    [Fact]
+    public void BroadcastOptimizerService_DetectsHeavyClips_BuildsArgs_AndProtectsActiveCacheFiles()
+    {
+        var cacheDir = Path.Combine(_tempDir, "cache");
+        using var opt = new BroadcastOptimizerService(cacheDir);
+
+        var ok1080i50 = new MediaItem { FilePath = @"C:\m\news.mp4", MediaType = MediaType.Video, Width = 1920, Height = 1080, FrameRate = 25.0 };
+        var big4k = new MediaItem { FilePath = @"C:\m\drone.mp4", MediaType = MediaType.Video, Width = 3840, Height = 2160, FrameRate = 25.0 };
+        var highFps = new MediaItem { FilePath = @"C:\m\sports.mp4", MediaType = MediaType.Video, Width = 1920, Height = 1080, FrameRate = 59.94 };
+        var mkv = new MediaItem { FilePath = @"C:\m\movie.mkv", MediaType = MediaType.Video, Width = 1920, Height = 1080, FrameRate = 25.0 };
+        var audio = new MediaItem { FilePath = @"C:\m\song.mp3", MediaType = MediaType.Audio };
+        var stream = new MediaItem { FilePath = "ndi://CAM1", MediaType = MediaType.LiveInput, Width = 3840, Height = 2160, FrameRate = 60.0 };
+
+        Assert.False(BroadcastOptimizerService.NeedsOptimization(ok1080i50, 1920, 1080, 25.0));
+        Assert.True(BroadcastOptimizerService.NeedsOptimization(big4k, 1920, 1080, 25.0));
+        Assert.True(BroadcastOptimizerService.NeedsOptimization(highFps, 1920, 1080, 25.0));
+        Assert.True(BroadcastOptimizerService.NeedsOptimization(mkv, 1920, 1080, 25.0));
+        Assert.False(BroadcastOptimizerService.NeedsOptimization(audio, 1920, 1080, 25.0));
+        Assert.False(BroadcastOptimizerService.NeedsOptimization(stream, 1920, 1080, 25.0));
+
+        var args = BroadcastOptimizerService.BuildFfmpegArgs(@"C:\m\in.mkv", @"C:\c\out.part.mp4", 1920, 1080, 25.0);
+        Assert.Contains("-threads 2", args);
+        Assert.Contains("scale=1920:1080", args);
+        Assert.Contains("fps=25", args);
+        Assert.Contains("-c:v libx264", args);
+        Assert.Contains("-ar 48000", args);
+        Assert.Contains("+faststart", args);
+
+        var p1 = opt.GetCacheOutputPath(@"C:\m\drone.mp4", 1920, 1080, 25.0);
+        var p2 = opt.GetCacheOutputPath(@"C:\m\drone.mp4", 1920, 1080, 25.0);
+        var p3 = opt.GetCacheOutputPath(@"C:\m\drone.mp4", 1280, 720, 50.0);
+        Assert.Equal(p1, p2);
+        Assert.NotEqual(p1, p3);
+
+        Directory.CreateDirectory(cacheDir);
+        var kept = Path.Combine(cacheDir, "active_111.mp4");
+        var unused = Path.Combine(cacheDir, "old_222.mp4");
+        File.WriteAllText(kept, "keep");
+        File.WriteAllText(unused, "delete");
+        Assert.True(opt.IsInCache(kept));
+
+        int deleted = opt.ClearCache(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { kept });
+        Assert.Equal(1, deleted);
+        Assert.True(File.Exists(kept));
+        Assert.False(File.Exists(unused));
+    }
 }

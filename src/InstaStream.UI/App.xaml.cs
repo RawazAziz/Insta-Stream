@@ -83,6 +83,8 @@ public partial class App : Application
             await hotkeyService.LoadAsync();
 
             _preferences = await _preferencesStore.LoadAsync();
+            var optimizer = _host.Services.GetRequiredService<BroadcastOptimizerService>();
+            optimizer.IsEnabled = _preferences.AutoOptimizeHeavyClips;
             AppThemeManager.ApplyPlaylistFontSize(_preferences.PlaylistFontSize);
             _webRemoteEnabled = _preferences.WebRemoteEnabled;
             _webRemotePort = _preferences.WebRemotePort;
@@ -291,7 +293,21 @@ public partial class App : Application
             ? $"Detected — {deckLinkOutput.ActiveDeviceName}"
             : "Not detected (install Blackmagic Desktop Video driver)";
 
-        var dialog = new SettingsWindow(channelSettings, outputSettings, currentAspect, _webRemoteEnabled, _webRemotePort, _webRemoteApiKey, hotkeyService, operatorLock, _preferences.PlaylistFontSize, deckLinkStatus)
+        var optimizer = _host?.Services.GetService<BroadcastOptimizerService>();
+        var dialog = new SettingsWindow(
+            channelSettings,
+            outputSettings,
+            currentAspect,
+            _webRemoteEnabled,
+            _webRemotePort,
+            _webRemoteApiKey,
+            hotkeyService,
+            operatorLock,
+            _preferences.PlaylistFontSize,
+            deckLinkStatus,
+            _preferences.AutoOptimizeHeavyClips,
+            cacheStatsProvider: optimizer != null ? () => optimizer.GetCacheStats() : null,
+            clearCacheHandler: optimizer != null ? () => optimizer.ClearCache(vm.GetActivePlaylistFilePaths()) : null)
         {
             Owner = owner
         };
@@ -385,6 +401,8 @@ public partial class App : Application
             _preferences.AutoFillEnabled = vm.AutoFillEnabled;
             _preferences.SelectedFillerPlaylistName = vm.SelectedFillerPlaylistName;
             _preferences.PlaylistFontSize = dialog.ResultPlaylistFontSize;
+            _preferences.AutoOptimizeHeavyClips = dialog.ResultAutoOptimizeHeavyClips;
+            if (optimizer != null) optimizer.IsEnabled = _preferences.AutoOptimizeHeavyClips;
             AppThemeManager.ApplyPlaylistFontSize(_preferences.PlaylistFontSize);
             await SavePreferencesSafeAsync();
 

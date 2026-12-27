@@ -23,6 +23,8 @@ public partial class SettingsWindow : Window
     private readonly ObservableCollection<HotkeyEditRow> _hotkeyRows = new();
     private readonly string _initialThemeKey;
     private readonly double _initialPlaylistFontSize;
+    private readonly Func<int>? _clearCacheHandler;
+    private readonly Func<(int FileCount, long TotalBytes)>? _cacheStatsProvider;
     private bool _suppressLivePreview = true;
 
     public string ResultChannelName { get; private set; } = "Insta Stream";
@@ -33,6 +35,7 @@ public partial class SettingsWindow : Window
     public int ResultScreenIndex { get; private set; } = 0;
     public string ResultWatchFolderPath { get; private set; } = string.Empty;
     public bool ResultResumeAfterCrash { get; private set; } = true;
+    public bool ResultAutoOptimizeHeavyClips { get; private set; } = true;
     public string ResultStreamingUrl { get; private set; } = string.Empty;
     public string? ResultNewStreamKey { get; private set; }
     public bool ResultWebRemoteEnabled { get; private set; } = true;
@@ -53,13 +56,20 @@ public partial class SettingsWindow : Window
         HotkeyService? hotkeyService = null,
         UserSettings? operatorLock = null,
         double playlistFontSize = AppThemeManager.DefaultPlaylistFontSize,
-        string? deckLinkStatus = null)
+        string? deckLinkStatus = null,
+        bool autoOptimizeHeavyClips = true,
+        Func<(int FileCount, long TotalBytes)>? cacheStatsProvider = null,
+        Func<int>? clearCacheHandler = null)
     {
         InitializeComponent();
+        _cacheStatsProvider = cacheStatsProvider;
+        _clearCacheHandler = clearCacheHandler;
         if (!string.IsNullOrWhiteSpace(deckLinkStatus))
         {
             DeckLinkStatusText.Text = $"SDI / DeckLink Hardware: {deckLinkStatus}";
         }
+        AutoOptimizeCheck.IsChecked = autoOptimizeHeavyClips;
+        UpdateOptimizerCacheLabel();
 
         _initialThemeKey = AppThemeManager.NormalizeThemeKey(channelSettings.Theme);
         ResultThemeKey = _initialThemeKey;
@@ -171,6 +181,28 @@ public partial class SettingsWindow : Window
         }
     }
 
+    private void ClearOptimizerCache_Click(object sender, RoutedEventArgs e)
+    {
+        int removed = _clearCacheHandler?.Invoke() ?? 0;
+        UpdateOptimizerCacheLabel();
+        MessageBox.Show(this, $"Removed {removed} unused cached video file(s).", "Broadcast Cache", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private void UpdateOptimizerCacheLabel()
+    {
+        if (OptimizerCacheStatusText == null) return;
+        var (count, bytes) = _cacheStatsProvider?.Invoke() ?? (0, 0);
+        if (count == 0)
+        {
+            OptimizerCacheStatusText.Text = "Cache: Empty";
+        }
+        else
+        {
+            double mb = bytes / (1024.0 * 1024.0);
+            OptimizerCacheStatusText.Text = $"Cache: {count} file(s), {mb:F0} MB (unused files can be cleared)";
+        }
+    }
+
     private void BrowseWatchFolder_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new Microsoft.Win32.OpenFolderDialog
@@ -236,6 +268,7 @@ public partial class SettingsWindow : Window
         ResultScreenIndex = MonitorsBox.SelectedItem is DisplayMonitorInfo mon ? mon.Index : 0;
         ResultWatchFolderPath = WatchFolderBox.Text.Trim();
         ResultResumeAfterCrash = ResumeAfterCrashCheck.IsChecked == true;
+        ResultAutoOptimizeHeavyClips = AutoOptimizeCheck.IsChecked == true;
         ResultStreamingUrl = StreamingUrlBox.Text.Trim();
         ResultNewStreamKey = string.IsNullOrEmpty(StreamKeyBox.Password) ? null : StreamKeyBox.Password;
         ResultWebRemoteEnabled = EnableWebRemoteCheck.IsChecked == true;

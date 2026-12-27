@@ -45,6 +45,7 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly WatchFolderService? _watchFolder;
     private readonly CrashRecoveryService? _crashRecovery;
     private readonly TickerDataFeedService _tickerFeed;
+    private readonly BroadcastOptimizerService? _optimizer;
     private readonly Dispatcher? _dispatcher;
     private readonly DispatcherTimer? _wallClockTimer;
     private readonly string _jinglesPath;
@@ -74,6 +75,8 @@ public partial class MainWindowViewModel : ObservableObject
     private EventHandler<ScheduleEntry>? _onScheduleTriggered;
     private EventHandler<string>? _onConflictDetected;
     private EventHandler<string>? _onHotkeyPressed;
+    private EventHandler<string>? _onOptimizerStatusChanged;
+    private EventHandler<ClipOptimizedArgs>? _onClipOptimized;
     private bool _suppressCgSync;
     private bool _suppressSelectedSync;
     private bool _suppressOutputModeSync;
@@ -400,7 +403,8 @@ public partial class MainWindowViewModel : ObservableObject
         WatchFolderService? watchFolder = null,
         CrashRecoveryService? crashRecovery = null,
         TickerDataFeedService? tickerFeed = null,
-        IDeckLinkOutputService? deckLinkOutput = null)
+        IDeckLinkOutputService? deckLinkOutput = null,
+        BroadcastOptimizerService? optimizer = null)
     {
         _playbackEngine = playbackEngine;
         _outputDevice = outputDevice as SimulatedOutputDevice;
@@ -417,6 +421,7 @@ public partial class MainWindowViewModel : ObservableObject
         _watchFolder = watchFolder;
         _crashRecovery = crashRecovery;
         _tickerFeed = tickerFeed ?? new TickerDataFeedService();
+        _optimizer = optimizer;
         _dispatcher = Application.Current?.Dispatcher is { } appDispatcher && appDispatcher.CheckAccess()
             ? appDispatcher
             : null;
@@ -564,12 +569,24 @@ public partial class MainWindowViewModel : ObservableObject
                 CurrentItem = null;
                 CanSeek = false;
             }
+            if (_optimizer != null && _optimizer.TryGetOptimizedPath(item.FilePath, out var cachedPath))
+            {
+                ApplyOptimizedClipPath(new ClipOptimizedArgs(item.FilePath, cachedPath, VideoModeCatalog.Resolve(SelectedOutputVideoMode)));
+            }
             UpdateActiveMarker();
             UpdatePredictedAirTimes();
             UpdatePlaceholder();
             UpdatePlayoutStatusHud();
         });
         _playbackEngine.ClipEnded += _onClipEnded;
+
+        if (_optimizer != null)
+        {
+            _onOptimizerStatusChanged = (_, msg) => RunOnUi(() => StatusText = msg);
+            _onClipOptimized = (_, args) => RunOnUi(() => ApplyOptimizedClipPath(args));
+            _optimizer.StatusChanged += _onOptimizerStatusChanged;
+            _optimizer.ClipOptimized += _onClipOptimized;
+        }
 
         _onPositionChanged = (_, e) =>
         {
@@ -835,6 +852,7 @@ public partial class MainWindowViewModel : ObservableObject
         _rundownAnchorStart = playlist.Items.Any() ? TruncateToWholeSecond(DateTime.Now) : null;
 
         int idx = 0;
+        var optSpec = VideoModeCatalog.Resolve(SelectedOutputVideoMode);
         foreach (var pi in playlist.Items.OrderBy(i => i.Order))
         {
             if (pi.MediaItem == null) continue;
@@ -847,6 +865,7 @@ public partial class MainWindowViewModel : ObservableObject
                 pi.CGTemplate?.Name,
                 pi.FixedStartTime);
             PlaylistItems.Add(vm);
+            _optimizer?.Enqueue(pi.MediaItem, optSpec);
         }
         CurrentPlaylistName = playlist.Name;
         LoopPlaylist = playlist.Loop;
@@ -2134,6 +2153,7 @@ public partial class MainWindowViewModel : ObservableObject
                 ? await _scanner.ScanBatchAsync(expandedMediaFiles, analyzeLoudness: true, progress: progress)
                 : Array.Empty<MediaItem>();
 
+            var optSpec = VideoModeCatalog.Resolve(SelectedOutputVideoMode);
             foreach (var item in scannedItems)
             {
                 if (item.IsCorrupt)
@@ -2146,6 +2166,7 @@ public partial class MainWindowViewModel : ObservableObject
                 var vm = new PlaylistItemViewModel(item, insertIndex);
                 insertIndex = InsertAtCursor(vm, insertIndex);
                 addedCount++;
+                _optimizer?.Enqueue(item, optSpec);
             }
         }
         catch (Exception ex)
@@ -4050,8 +4071,10 @@ public partial class MainWindowViewModel : ObservableObject
         if (WatchAutoAddToQueue &&
             !PlaylistItems.Any(p => string.Equals(p.MediaItem.FilePath, item.FilePath, StringComparison.OrdinalIgnoreCase)))
         {
-            var vm = new PlaylistItemViewModel(item.Clone(), PlaylistItems.Count);
+            var cloned = item.Clone();
+            var vm = new PlaylistItemViewModel(cloned, PlaylistItems.Count);
             PlaylistItems.Add(vm);
+            _optimizer?.Enqueue(cloned, VideoModeCatalog.Resolve(SelectedOutputVideoMode));
             ReorderIndices();
             UpdatePlaylistTotals();
             await SyncEnginePlaylistAsync();
@@ -4472,10 +4495,55 @@ public partial class MainWindowViewModel : ObservableObject
         if (_hotkeys != null && _onHotkeyPressed != null)
             _hotkeys.HotkeyPressed -= _onHotkeyPressed;
 
+        if (_optimizer != null)
+        {
+            if (_onOptimizerStatusChanged != null) _optimizer.StatusChanged -= _onOptimizerStatusChanged;
+            if (_onClipOptimized != null) _optimizer.ClipOptimized -= _onClipOptimized;
+        }
+
         _pvwDecoder?.Dispose();
         _pvwDecoder = null;
         _tickerFeed.StopPolling();
         _currentProcess.Dispose();
+    }
+
+    public ISet<string> GetActivePlaylistFilePaths()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var vm in PlaylistItems)
+        {
+            if (!string.IsNullOrWhiteSpace(vm.MediaItem.FilePath))
+                set.Add(vm.MediaItem.FilePath);
+        }
+        return set;
+    }
+
+    private void ApplyOptimizedClipPath(ClipOptimizedArgs args)
+    {
+        bool swapped = false;
+        foreach (var vm in PlaylistItems)
+        {
+            if (!string.Equals(vm.MediaItem.FilePath, args.SourcePath, StringComparison.OrdinalIgnoreCase))
+                continue;
+            // Never swap the file path of the clip currently playing on air.
+            if (CurrentItem?.Id == vm.MediaItem.Id && PlaybackState != PlaybackState.Stopped)
+                continue;
+
+            vm.MediaItem.FilePath = args.OptimizedPath;
+            vm.MediaItem.Width = args.TargetSpec.Width;
+            vm.MediaItem.Height = args.TargetSpec.Height;
+            vm.MediaItem.FrameRate = args.TargetSpec.FrameRate;
+            vm.MediaItem.VideoCodec = "Progressive";
+            vm.MediaItem.AudioCodec = "48.00KHz 2Ch";
+            vm.RefreshDisplay();
+            swapped = true;
+        }
+
+        if (swapped)
+        {
+            _ = SyncEnginePlaylistAsync();
+            _ = PersistPlaylistSafeAsync();
+        }
     }
 
     private void RefreshPlaylistLists(IEnumerable<string> names)

@@ -65,6 +65,13 @@
 
                         <CheckBox x:Name="ResumeAfterCrashCheck" Content="Auto-Resume On-Air Rundown &amp; Position After Crash / Power Loss" Margin="0,0,0,8"/>
 
+                        <CheckBox x:Name="AutoOptimizeCheck" Content="Auto-Optimize Heavy Clips in Background (4K / &gt;35 fps / MKV / AVI / TS)" Margin="0,0,0,6"/>
+                        <DockPanel Margin="20,0,0,8">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource StudioButton}" Content="CLEAR CACHE" Click="ClearOptimizerCache_Click" Padding="10,3"
+                                    ToolTip="Delete unused cached MP4 files (clips used by the active rundown are kept)"/>
+                            <TextBlock x:Name="OptimizerCacheStatusText" Text="Cache: Empty" Foreground="#8E97A6" FontSize="10.5" VerticalAlignment="Center"/>
+                        </DockPanel>
+
                         <TextBlock x:Name="DeckLinkStatusText" Text="SDI / DeckLink Hardware: Checking..." Foreground="#8E97A6" FontSize="10.5" FontStyle="Italic" Margin="0,0,0,4"/>
                         <TextBlock Foreground="#8E97A6" FontSize="10.5" TextWrapping="Wrap">
                             <Run Text="NDI® is a registered trademark of Vizrt NDI AB — "/>

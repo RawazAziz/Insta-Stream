@@ -31,6 +31,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<WatchFolderService>();
         services.AddSingleton<CrashRecoveryService>();
         services.AddSingleton<TickerDataFeedService>();
+        services.AddSingleton<BroadcastOptimizerService>();
 
         return services;
     }
