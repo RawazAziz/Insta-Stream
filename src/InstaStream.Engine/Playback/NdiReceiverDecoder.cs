@@ -45,12 +45,15 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
     private int _audioSampleRate = 48000;
     private int _audioChannels = 2;
     private TimeSpan _position = TimeSpan.Zero;
+    private TimeSpan _nextAudioTimestamp = TimeSpan.Zero;
     private long _frameNumber = 0;
     private long _audioFrameNumber = 0;
     private bool _isOpen;
     private bool _isEndOfStream;
     private bool _disposed;
     private int _activeCaptureCalls;
+    private IntPtr _pendingDestroyHandle = IntPtr.Zero;
+    private NDIlib_recv_destroy_delegate? _pendingDestroyFn;
 
     public bool HasVideo => true;
     public bool HasAudio => true;
@@ -157,6 +160,7 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
                     }
 
                     _position = TimeSpan.Zero;
+                    _nextAudioTimestamp = TimeSpan.Zero;
                     _frameNumber = 0;
                     _audioFrameNumber = 0;
                     _isEndOfStream = false;
@@ -247,16 +251,32 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
             }
             finally
             {
-                Interlocked.Decrement(ref _activeCaptureCalls);
+                if (Interlocked.Decrement(ref _activeCaptureCalls) == 0)
+                {
+                    IntPtr toDestroy = IntPtr.Zero;
+                    NDIlib_recv_destroy_delegate? destroyFn = null;
+                    lock (_lock)
+                    {
+                        if (_activeCaptureCalls == 0 && _pendingDestroyHandle != IntPtr.Zero)
+                        {
+                            toDestroy = _pendingDestroyHandle;
+                            destroyFn = _pendingDestroyFn;
+                            _pendingDestroyHandle = IntPtr.Zero;
+                            _pendingDestroyFn = null;
+                        }
+                    }
+                    if (toDestroy != IntPtr.Zero && destroyFn != null)
+                    {
+                        try { destroyFn(toDestroy); } catch { }
+                    }
+                }
             }
         }
 
         // Keep live feed alive instead of terminating playback if source briefly stalls or has not connected yet
         var holdInterval = TimeSpan.FromSeconds(1.0 / _frameRate);
-        var black = VideoFrame.AllocateBgra32(_width, _height, _position, holdInterval, _frameNumber++);
-        byte* p = (byte*)black.Data;
-        int len = black.BufferSize;
-        for (int i = 3; i < len; i += 4) p[i] = 255;
+        var black = VideoFrame.AllocateBgra32(_width, _height, _position, holdInterval, _frameNumber++, clearBuffer: false);
+        new Span<uint>((uint*)black.Data, black.BufferSize / 4).Fill(0xFF000000u);
         _position += holdInterval;
         return black;
     }
@@ -270,7 +290,17 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
         _audioChannels = ch;
 
         var duration = TimeSpan.FromSeconds((double)samples / sr);
-        var audioTs = _audioFrameNumber == 0 ? TimeSpan.Zero : TimeSpan.FromTicks(_position.Ticks);
+        // Advance monotonic audio PTS by sample duration instead of pinning every packet to video _position.
+        TimeSpan audioTs;
+        if (_audioFrameNumber == 0 || Math.Abs((_nextAudioTimestamp - _position).TotalMilliseconds) > 500)
+        {
+            audioTs = _position;
+        }
+        else
+        {
+            audioTs = _nextAudioTimestamp;
+        }
+        _nextAudioTimestamp = audioTs + duration;
         var af = AudioFrame.AllocateFloat32(sr, ch, samples, audioTs, duration, _audioFrameNumber++, clearBuffer: false);
 
         float* pDst = (float*)af.Data;
@@ -285,10 +315,18 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
             }
         }
 
-        _audioQueue.Enqueue(af);
-        while (_audioQueue.Count > 24 && _audioQueue.TryDequeue(out var dropped))
+        lock (_lock)
         {
-            dropped.Dispose();
+            if (!_isOpen || _disposed)
+            {
+                af.Dispose();
+                return;
+            }
+            _audioQueue.Enqueue(af);
+            while (_audioQueue.Count > 24 && _audioQueue.TryDequeue(out var dropped))
+            {
+                dropped.Dispose();
+            }
         }
     }
 
@@ -330,13 +368,27 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
             }
         }
 
-        if (recvToDestroy != IntPtr.Zero)
-        {
-            SpinWait.SpinUntil(() => Volatile.Read(ref _activeCaptureCalls) == 0, 500);
-        }
         if (recvToDestroy != IntPtr.Zero && destroyFn != null)
         {
-            try { destroyFn(recvToDestroy); } catch { }
+            SpinWait.SpinUntil(() => Volatile.Read(ref _activeCaptureCalls) == 0, 500);
+            // Defer native destroy if a capture call is still blocked inside NDIlib to prevent use-after-free.
+            bool canDestroyNow = false;
+            lock (_lock)
+            {
+                if (Volatile.Read(ref _activeCaptureCalls) == 0)
+                {
+                    canDestroyNow = true;
+                }
+                else
+                {
+                    _pendingDestroyHandle = recvToDestroy;
+                    _pendingDestroyFn = destroyFn;
+                }
+            }
+            if (canDestroyNow)
+            {
+                try { destroyFn(recvToDestroy); } catch { }
+            }
         }
     }
 
@@ -346,8 +398,8 @@ public sealed class NdiReceiverDecoder : IMediaDecoder
         {
             if (_disposed) return;
             _disposed = true;
-            Close();
         }
+        Close();
     }
 
     private TDelegate GetExport<TDelegate>(string exportName) where TDelegate : Delegate

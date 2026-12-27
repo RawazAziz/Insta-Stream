@@ -35,11 +35,12 @@ public sealed class NdiOutputService : INdiOutputService
 
     private readonly object _lock = new();
     private readonly object _videoStageLock = new();
-    private readonly object _audioLock = new();
+    private readonly object _audioQueueLock = new();
     private IntPtr _dllHandle = IntPtr.Zero;
     private IntPtr _senderHandle = IntPtr.Zero;
-    private IntPtr _planarAudioBuffer = IntPtr.Zero;
-    private int _planarAudioCapacityBytes = 0;
+    private IntPtr _pendingDestroyHandle = IntPtr.Zero;
+    private NDIlib_send_destroy_delegate? _pendingDestroyFn;
+    private int _activeNativeCalls;
     private IntPtr _blackVideoBuffer = IntPtr.Zero;
     private int _blackVideoWidth = 0;
     private int _blackVideoHeight = 0;
@@ -58,6 +59,13 @@ public sealed class NdiOutputService : INdiOutputService
     private readonly AutoResetEvent _videoSignal = new(false);
     private Thread? _videoWorker;
     private volatile bool _videoWorkerRunning;
+    // Bounded async audio queue so NDI network backpressure never stalls PlaybackLoop.
+    private readonly Queue<(IntPtr Ptr, int ByteSize, int SampleRate, int Channels, int Samples)> _audioQueue = new();
+    private readonly Stack<IntPtr> _audioChunkPool = new();
+    private int _audioChunkPoolBytes;
+    private readonly AutoResetEvent _audioSignal = new(false);
+    private Thread? _audioWorker;
+    private volatile bool _audioWorkerRunning;
     private bool _ndiInitialized;
     private bool _isEnabled = true;
     private bool _disposed;
@@ -206,30 +214,31 @@ public sealed class NdiOutputService : INdiOutputService
 
     public unsafe void SendAudioFrame(IAudioFrame frame, float gain = 1.0f)
     {
-        if (frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0 || frame.Channels <= 0)
+        if (_disposed || !_isEnabled || !_audioWorkerRunning || frame == null || frame.Data == IntPtr.Zero || frame.Samples <= 0 || frame.Channels <= 0)
             return;
 
-        lock (_audioLock)
+        int samples = frame.Samples;
+        int channels = frame.Channels;
+        int neededBytes = checked(samples * channels * sizeof(float));
+
+        lock (_audioQueueLock)
         {
-            var sender = _senderHandle;
-            var sendAudioFn = _fnSendAudioV2;
-            if (_disposed || !_isEnabled || sender == IntPtr.Zero || sendAudioFn == null)
+            if (_disposed || !_isEnabled || !_audioWorkerRunning || _senderHandle == IntPtr.Zero)
                 return;
 
-            int samples = frame.Samples;
-            int channels = frame.Channels;
-            int neededBytes = samples * channels * sizeof(float);
-
-            if (_planarAudioBuffer == IntPtr.Zero || _planarAudioCapacityBytes < neededBytes)
+            if (_audioChunkPoolBytes < neededBytes)
             {
-                if (_planarAudioBuffer != IntPtr.Zero) Marshal.FreeHGlobal(_planarAudioBuffer);
-                _planarAudioBuffer = Marshal.AllocHGlobal(neededBytes);
-                _planarAudioCapacityBytes = neededBytes;
+                while (_audioChunkPool.Count > 0) Marshal.FreeHGlobal(_audioChunkPool.Pop());
+                _audioChunkPoolBytes = neededBytes;
             }
+
+            IntPtr chunkPtr = _audioChunkPool.Count > 0
+                ? _audioChunkPool.Pop()
+                : Marshal.AllocHGlobal(_audioChunkPoolBytes);
 
             // Convert interleaved IEEE float -> planar IEEE float (NDI audio_frame_v2 requirement)
             float* pSrc = (float*)frame.Data;
-            float* pDst = (float*)_planarAudioBuffer;
+            float* pDst = (float*)chunkPtr;
             float absGain = MathF.Max(0f, gain);
 
             if (frame.Format == AudioSampleFormat.FLTP)
@@ -259,20 +268,17 @@ public sealed class NdiOutputService : INdiOutputService
                 }
             }
 
-            var ndiAudio = new NDIlib_audio_frame_v2_t
+            while (_audioQueue.Count >= 24)
             {
-                sample_rate = frame.SampleRate,
-                no_channels = channels,
-                no_samples = samples,
-                timecode = NdiTimecodeSynthesize,
-                p_data = _planarAudioBuffer,
-                channel_stride_in_bytes = samples * sizeof(float),
-                p_metadata = IntPtr.Zero,
-                timestamp = 0
-            };
+                var dropped = _audioQueue.Dequeue();
+                if (_audioChunkPool.Count < 32) _audioChunkPool.Push(dropped.Ptr);
+                else Marshal.FreeHGlobal(dropped.Ptr);
+            }
 
-            sendAudioFn(sender, ref ndiAudio);
+            _audioQueue.Enqueue((chunkPtr, neededBytes, frame.SampleRate, channels, samples));
         }
+
+        _audioSignal.Set();
     }
 
     public unsafe void SendBlackFrame(int width = 1920, int height = 1080, double frameRate = 25.0, bool isInterlaced = false)
@@ -294,12 +300,7 @@ public sealed class NdiOutputService : INdiOutputService
                 _blackVideoHeight = height;
 
                 // Opaque black BGRA pixels: (B=0, G=0, R=0, A=255) -> 0xFF000000
-                uint* pPixels = (uint*)_blackVideoBuffer;
-                int pixelCount = width * height;
-                for (int i = 0; i < pixelCount; i++)
-                {
-                    pPixels[i] = 0xFF000000u;
-                }
+                new Span<uint>((uint*)_blackVideoBuffer, width * height).Fill(0xFF000000u);
             }
 
             var (fpsN, fpsD) = ToNdiRationalFrameRate(frameRate);
@@ -580,11 +581,51 @@ public sealed class NdiOutputService : INdiOutputService
             Name = "NDI-VideoSender"
         };
         _videoWorker.Start();
+
+        _audioWorkerRunning = true;
+        _audioWorker = new Thread(AudioWorkerLoop)
+        {
+            IsBackground = true,
+            Name = "NDI-AudioSender"
+        };
+        _audioWorker.Start();
+    }
+
+    private bool TryBeginNativeCall(out IntPtr sender)
+    {
+        lock (_lock)
+        {
+            sender = _senderHandle;
+            if (sender == IntPtr.Zero || _disposed) return false;
+            Interlocked.Increment(ref _activeNativeCalls);
+            return true;
+        }
+    }
+
+    private void EndNativeCall()
+    {
+        if (Interlocked.Decrement(ref _activeNativeCalls) != 0) return;
+        IntPtr toDestroy = IntPtr.Zero;
+        NDIlib_send_destroy_delegate? destroyFn = null;
+        lock (_lock)
+        {
+            if (_activeNativeCalls == 0 && _pendingDestroyHandle != IntPtr.Zero)
+            {
+                toDestroy = _pendingDestroyHandle;
+                destroyFn = _pendingDestroyFn;
+                _pendingDestroyHandle = IntPtr.Zero;
+                _pendingDestroyFn = null;
+            }
+        }
+        if (toDestroy != IntPtr.Zero && destroyFn != null)
+        {
+            try { destroyFn(toDestroy); } catch { }
+        }
     }
 
     private void VideoWorkerLoop()
     {
-        using var boost = InstaStream.Engine.Playback.RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
+        try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { }
         while (_videoWorkerRunning)
         {
             _videoSignal.WaitOne(100);
@@ -610,28 +651,36 @@ public sealed class NdiOutputService : INdiOutputService
 
             try
             {
-                var sender = _senderHandle;
                 var sendFn = _fnSendVideoV2;
-                if (!_videoWorkerRunning || sender == IntPtr.Zero || sendFn == null || pData == IntPtr.Zero)
+                if (!_videoWorkerRunning || sendFn == null || pData == IntPtr.Zero)
+                    continue;
+                if (!TryBeginNativeCall(out var sender))
                     continue;
 
-                var ndiFrame = new NDIlib_video_frame_v2_t
+                try
                 {
-                    xres = w,
-                    yres = h,
-                    FourCC = FourCC_BGRA,
-                    frame_rate_N = fpsN,
-                    frame_rate_D = fpsD,
-                    picture_aspect_ratio = (float)w / h,
-                    frame_format_type = interlaced ? 0 : 1,
-                    timecode = NdiTimecodeSynthesize,
-                    p_data = pData,
-                    line_stride_in_bytes = stride,
-                    p_metadata = IntPtr.Zero,
-                    timestamp = 0
-                };
+                    var ndiFrame = new NDIlib_video_frame_v2_t
+                    {
+                        xres = w,
+                        yres = h,
+                        FourCC = FourCC_BGRA,
+                        frame_rate_N = fpsN,
+                        frame_rate_D = fpsD,
+                        picture_aspect_ratio = (float)w / h,
+                        frame_format_type = interlaced ? 0 : 1,
+                        timecode = NdiTimecodeSynthesize,
+                        p_data = pData,
+                        line_stride_in_bytes = stride,
+                        p_metadata = IntPtr.Zero,
+                        timestamp = 0
+                    };
 
-                sendFn(sender, ref ndiFrame);
+                    sendFn(sender, ref ndiFrame);
+                }
+                finally
+                {
+                    EndNativeCall();
+                }
             }
             catch { }
             finally
@@ -644,16 +693,77 @@ public sealed class NdiOutputService : INdiOutputService
         }
     }
 
+    private void AudioWorkerLoop()
+    {
+        using var boost = InstaStream.Engine.Playback.RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
+        while (_audioWorkerRunning)
+        {
+            _audioSignal.WaitOne(100);
+            while (_audioWorkerRunning)
+            {
+                (IntPtr Ptr, int ByteSize, int SampleRate, int Channels, int Samples) item;
+                lock (_audioQueueLock)
+                {
+                    if (_audioQueue.Count == 0) break;
+                    item = _audioQueue.Dequeue();
+                }
+
+                try
+                {
+                    var sendAudioFn = _fnSendAudioV2;
+                    if (_audioWorkerRunning && sendAudioFn != null && item.Ptr != IntPtr.Zero && TryBeginNativeCall(out var sender))
+                    {
+                        try
+                        {
+                            var ndiAudio = new NDIlib_audio_frame_v2_t
+                            {
+                                sample_rate = item.SampleRate,
+                                no_channels = item.Channels,
+                                no_samples = item.Samples,
+                                timecode = NdiTimecodeSynthesize,
+                                p_data = item.Ptr,
+                                channel_stride_in_bytes = item.Samples * sizeof(float),
+                                p_metadata = IntPtr.Zero,
+                                timestamp = 0
+                            };
+                            sendAudioFn(sender, ref ndiAudio);
+                        }
+                        finally
+                        {
+                            EndNativeCall();
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (item.Ptr != IntPtr.Zero)
+                    {
+                        lock (_audioQueueLock)
+                        {
+                            if (_audioChunkPool.Count < 32 && _audioChunkPoolBytes >= item.ByteSize)
+                                _audioChunkPool.Push(item.Ptr);
+                            else
+                                Marshal.FreeHGlobal(item.Ptr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private void DestroySenderLocked()
     {
         _videoWorkerRunning = false;
+        _audioWorkerRunning = false;
         _videoSignal.Set();
+        _audioSignal.Set();
         var worker = _videoWorker;
         _videoWorker = null;
-        if (worker != null && worker != Thread.CurrentThread)
-        {
-            worker.Join(1500);
-        }
+        var audioWorker = _audioWorker;
+        _audioWorker = null;
+        if (worker != null && worker != Thread.CurrentThread) worker.Join(1500);
+        if (audioWorker != null && audioWorker != Thread.CurrentThread) audioWorker.Join(1500);
 
         lock (_videoStageLock)
         {
@@ -661,13 +771,30 @@ public sealed class NdiOutputService : INdiOutputService
             _videoReadySlot = -1;
             _videoSendingSlot = -1;
         }
-
-        lock (_audioLock)
+        lock (_audioQueueLock)
         {
-            if (_senderHandle != IntPtr.Zero && _fnSendDestroy != null)
+            while (_audioQueue.Count > 0)
             {
-                try { _fnSendDestroy(_senderHandle); } catch { }
-                _senderHandle = IntPtr.Zero;
+                var item = _audioQueue.Dequeue();
+                if (_audioChunkPool.Count < 32) _audioChunkPool.Push(item.Ptr);
+                else Marshal.FreeHGlobal(item.Ptr);
+            }
+        }
+
+        var handle = _senderHandle;
+        var destroyFn = _fnSendDestroy;
+        _senderHandle = IntPtr.Zero;
+        if (handle != IntPtr.Zero && destroyFn != null)
+        {
+            // Defer native destroy if a worker is still blocked inside NDIlib_send_send_* to avoid use-after-free.
+            if (Volatile.Read(ref _activeNativeCalls) == 0)
+            {
+                try { destroyFn(handle); } catch { }
+            }
+            else
+            {
+                _pendingDestroyHandle = handle;
+                _pendingDestroyFn = destroyFn;
             }
         }
     }
@@ -712,11 +839,10 @@ public sealed class NdiOutputService : INdiOutputService
             if (_disposed) return;
             _disposed = true;
 
-            if (_planarAudioBuffer != IntPtr.Zero)
+            lock (_audioQueueLock)
             {
-                Marshal.FreeHGlobal(_planarAudioBuffer);
-                _planarAudioBuffer = IntPtr.Zero;
-                _planarAudioCapacityBytes = 0;
+                while (_audioChunkPool.Count > 0) Marshal.FreeHGlobal(_audioChunkPool.Pop());
+                _audioChunkPoolBytes = 0;
             }
 
             if (_blackVideoBuffer != IntPtr.Zero)
@@ -738,6 +864,7 @@ public sealed class NdiOutputService : INdiOutputService
                 }
             }
             _videoSignal.Dispose();
+            _audioSignal.Dispose();
 
             _fnInit = null;
             _fnDestroy = null;

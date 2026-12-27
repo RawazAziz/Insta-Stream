@@ -84,6 +84,14 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
     private string _cachedClockText = "";
     private float _cachedClockWidth;
     private float _cachedClockCanvasHeight;
+    private byte[]? _vectorCacheBytes;
+    private int[]? _vectorCacheRowMinX;
+    private int[]? _vectorCacheRowMaxX;
+    private int _vectorCacheMinY;
+    private int _vectorCacheMaxY = -1;
+    private string? _vectorCacheKey;
+    private int _vectorCacheW;
+    private int _vectorCacheH;
 
     public event EventHandler<CGElement>? ElementAdded;
     public event EventHandler<CGElement>? ElementRemoved;
@@ -780,18 +788,106 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
 
         if (hasLogo || hasOtherVector)
         {
+            byte[]? vecBytes = null;
+            int[]? vecMinX = null;
+            int[]? vecMaxX = null;
+            int vecMinY = 0, vecMaxY = -1;
+            bool usedCache = false;
+
             lock (_lock)
             {
                 if (!HasVectorSkiaOverlays) return;
-                var outInfo = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-                using var surface = SKSurface.Create(outInfo, targetData, targetStride);
-                if (surface != null)
+                // Cache non-ticker, non-custom vector overlays (Clock/Logo/LowerThird/Subtitles) so 24/25 frames skip SKSurface.
+                if (!IsTickerEnabled && _customElements.IsEmpty)
                 {
-                    DrawBroadcastOverlaysLocked(surface.Canvas, canvasW, canvasH);
-                    surface.Canvas.Flush();
+                    long sec = IsClockEnabled ? DateTime.Now.Ticks / TimeSpan.TicksPerSecond : -1;
+                    string key = string.Join("|",
+                        canvasW, canvasH,
+                        IsLogoEnabled && _logoImage != null, _logoPath ?? "", LogoCorner, LogoOpacity.ToString("F2"), LogoScale.ToString("F3"),
+                        IsClockEnabled, ClockFormat ?? "", sec,
+                        IsLowerThirdEnabled, LowerThirdTitle ?? "", LowerThirdSubtitle ?? "",
+                        IsSubtitlesEnabled, ActiveSubtitleText ?? "");
+
+                    if (_vectorCacheBytes == null || _vectorCacheW != canvasW || _vectorCacheH != canvasH || _vectorCacheKey != key)
+                    {
+                        RebuildVectorCacheLocked(canvasW, canvasH, key);
+                    }
+
+                    vecBytes = _vectorCacheBytes;
+                    vecMinX = _vectorCacheRowMinX;
+                    vecMaxX = _vectorCacheRowMaxX;
+                    vecMinY = _vectorCacheMinY;
+                    vecMaxY = _vectorCacheMaxY;
+                    usedCache = vecBytes != null;
+                }
+
+                if (!usedCache)
+                {
+                    var outInfo = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+                    using var surface = SKSurface.Create(outInfo, targetData, targetStride);
+                    if (surface != null)
+                    {
+                        DrawBroadcastOverlaysLocked(surface.Canvas, canvasW, canvasH);
+                        surface.Canvas.Flush();
+                    }
                 }
             }
+
+            if (usedCache && vecBytes != null && vecMaxY >= vecMinY)
+            {
+                BlendBgraSpansUnsafe(
+                    targetData, targetStride, 0, vecMinY,
+                    vecBytes, canvasW * 4, 0, vecMinY,
+                    canvasW, vecMaxY - vecMinY + 1,
+                    vecMinX, vecMaxX, vecMinY,
+                    1.0);
+            }
         }
+    }
+
+    private unsafe void RebuildVectorCacheLocked(int canvasW, int canvasH, string key)
+    {
+        int stride = canvasW * 4;
+        int totalBytes = stride * canvasH;
+        var info = new SKImageInfo(canvasW, canvasH, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+        using var surface = SKSurface.Create(info);
+        if (surface == null)
+        {
+            _vectorCacheBytes = null;
+            _vectorCacheKey = null;
+            _vectorCacheMaxY = -1;
+            return;
+        }
+
+        surface.Canvas.Clear(SKColors.Transparent);
+        DrawBroadcastOverlaysLocked(surface.Canvas, canvasW, canvasH);
+        surface.Canvas.Flush();
+
+        if (_vectorCacheBytes == null || _vectorCacheBytes.Length != totalBytes)
+        {
+            _vectorCacheBytes = new byte[totalBytes];
+            _vectorCacheRowMinX = new int[canvasH];
+            _vectorCacheRowMaxX = new int[canvasH];
+        }
+
+        fixed (byte* pDst = _vectorCacheBytes)
+        {
+            if (surface.ReadPixels(info, (IntPtr)pDst, stride, 0, 0))
+            {
+                ClipMediaCgPlayer.ComputeActiveRowBounds(
+                    _vectorCacheBytes, canvasW, canvasH,
+                    _vectorCacheRowMinX!, _vectorCacheRowMaxX!,
+                    out _vectorCacheMinY, out _vectorCacheMaxY);
+                _vectorCacheW = canvasW;
+                _vectorCacheH = canvasH;
+                _vectorCacheKey = key;
+                return;
+            }
+        }
+
+        _vectorCacheBytes = null;
+        _vectorCacheKey = null;
+        _vectorCacheMaxY = -1;
     }
 
     private void InvalidateScaledLogoLocked()
@@ -1179,6 +1275,11 @@ public sealed class SkiaCGOverlayEngine : ICGEngine
         _cachedTickerRaw = null;
         _cachedTickerFormatted = null;
         _cachedTickerCanvasHeight = 0;
+        _vectorCacheKey = null;
+        _vectorCacheBytes = null;
+        _vectorCacheRowMinX = null;
+        _vectorCacheRowMaxX = null;
+        _vectorCacheMaxY = -1;
 
         _clockFont?.Dispose(); _clockFont = null;
         _l3TitleFont?.Dispose(); _l3TitleFont = null;

@@ -576,4 +576,139 @@ public sealed class SchedulerAndPlaylistTests : IDisposable
         Assert.Equal(1, output.FramesOutput);
         Assert.Equal(0, previewEvents);
     }
+
+    [Fact]
+    public async Task FFmpegPlaybackEngine_LiveSeekWhilePlaying_ContinuesCleanlyWithoutRace()
+    {
+        var factory = new SeekableAvDecoderFactory();
+        var outDev = new SlowOutputStub(delayMs: 0);
+        using var engine = new FFmpegPlaybackEngine(outputDevice: outDev, decoderFactory: factory);
+
+        var playlist = new Playlist
+        {
+            Name = "LiveSeek",
+            AutoPlayNext = false,
+            Items =
+            {
+                new PlaylistItem
+                {
+                    Order = 0,
+                    MediaItem = new MediaItem
+                    {
+                        Id = Guid.NewGuid(),
+                        Name = "SeekClip",
+                        FilePath = "seek.stub",
+                        MediaType = MediaType.Video,
+                        Duration = TimeSpan.FromSeconds(10),
+                        FrameRate = 25.0
+                    }
+                }
+            }
+        };
+
+        var errors = new List<string>();
+        engine.ErrorOccurred += (_, msg) => errors.Add(msg);
+
+        Assert.True(await engine.LoadPlaylistAsync(playlist));
+        Assert.True(await engine.PlayAsync());
+        await Task.Delay(80);
+        await engine.SeekAsync(TimeSpan.FromSeconds(4));
+        await Task.Delay(80);
+        Assert.True(engine.Position >= TimeSpan.FromSeconds(3.9), $"Expected position near 4s after seek, got {engine.Position}.");
+        await engine.PauseAsync();
+        await engine.PlayAsync();
+        await Task.Delay(60);
+        await engine.StopAsync();
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public async Task SkiaCGOverlayEngine_CachedVectorOverlay_RendersIdenticallyAcrossFrames()
+    {
+        using var cg = new SkiaCGOverlayEngine();
+        await cg.InitializeAsync(320, 180, 25.0);
+        cg.IsClockEnabled = true;
+        cg.ClockFormat = "'12:00:00'";
+        cg.IsLowerThirdEnabled = true;
+        cg.LowerThirdTitle = "LIVE";
+        cg.LowerThirdSubtitle = "TEST";
+
+        using var f1 = VideoFrame.AllocateBgra32(320, 180, TimeSpan.Zero, TimeSpan.FromMilliseconds(40), clearBuffer: true);
+        using var f2 = VideoFrame.AllocateBgra32(320, 180, TimeSpan.Zero, TimeSpan.FromMilliseconds(40), clearBuffer: true);
+        cg.ComposeOrApplyInPlace(f1, AspectRatioMode.Letterbox, null, 1.0, TransitionType.Cut, out var alloc1);
+        cg.ComposeOrApplyInPlace(f2, AspectRatioMode.Letterbox, null, 1.0, TransitionType.Cut, out var alloc2);
+        Assert.Null(alloc1);
+        Assert.Null(alloc2);
+
+        int[] p1 = new int[320 * 180];
+        int[] p2 = new int[320 * 180];
+        Marshal.Copy(f1.Data, p1, 0, p1.Length);
+        Marshal.Copy(f2.Data, p2, 0, p2.Length);
+        Assert.Contains(p1, px => (px & 0x00FFFFFF) != 0);
+        Assert.Equal(p1, p2);
+    }
+
+    [Fact]
+    public async Task NAudioOutput_HandlesMixedSampleRatesAndStopWithoutThrowing()
+    {
+        using var audio = new NAudioOutput();
+        await audio.InitializeAsync(48000, 2);
+        await audio.StartAsync();
+
+        using var f48 = AudioFrame.AllocateFloat32(48000, 2, 960, TimeSpan.Zero, TimeSpan.FromMilliseconds(20), clearBuffer: true);
+        using var f44 = AudioFrame.AllocateFloat32(44100, 1, 882, TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(20), clearBuffer: true);
+        await audio.WriteAsync(f48);
+        await audio.WriteAsync(f44);
+        audio.ClearBuffer();
+        await audio.StopAsync();
+    }
+
+    private sealed class SeekableAvDecoderFactory : IMediaDecoderFactory
+    {
+        public IMediaDecoder CreateDecoder(string filePath) => new SeekableAvDecoder();
+    }
+
+    private sealed class SeekableAvDecoder : IMediaDecoder
+    {
+        private TimeSpan _pos;
+        private TimeSpan _audioPos;
+        public bool HasVideo => true;
+        public bool HasAudio => true;
+        public int AudioSampleRate => 48000;
+        public int AudioChannels => 2;
+        public TimeSpan Duration => TimeSpan.FromSeconds(10);
+        public TimeSpan Position => _pos;
+        public bool IsEndOfStream => _pos >= Duration;
+        public bool CanHandle(string filePath) => true;
+        public Task<MediaMetadata> ReadMetadataAsync(string filePath) =>
+            Task.FromResult(new MediaMetadata(Duration, 160, 90, 25.0, "Stub", "PCM", 1024));
+        public Task<bool> OpenAsync(string filePath, CancellationToken cancellationToken = default)
+        {
+            _pos = TimeSpan.Zero;
+            _audioPos = TimeSpan.Zero;
+            return Task.FromResult(true);
+        }
+        public Task<IFrame?> ReadNextFrameAsync(CancellationToken cancellationToken = default)
+        {
+            if (_pos >= Duration) return Task.FromResult<IFrame?>(null);
+            var f = VideoFrame.AllocateBgra32(160, 90, _pos, TimeSpan.FromMilliseconds(40), clearBuffer: false);
+            _pos += TimeSpan.FromMilliseconds(40);
+            return Task.FromResult<IFrame?>(f);
+        }
+        public Task<IAudioFrame?> ReadNextAudioFrameAsync(CancellationToken cancellationToken = default)
+        {
+            if (_audioPos >= Duration) return Task.FromResult<IAudioFrame?>(null);
+            var a = AudioFrame.AllocateFloat32(48000, 2, 960, _audioPos, TimeSpan.FromMilliseconds(20), clearBuffer: false);
+            _audioPos += TimeSpan.FromMilliseconds(20);
+            return Task.FromResult<IAudioFrame?>(a);
+        }
+        public Task<bool> SeekAsync(TimeSpan position, CancellationToken cancellationToken = default)
+        {
+            _pos = position;
+            _audioPos = position;
+            return Task.FromResult(true);
+        }
+        public void Close() { }
+        public void Dispose() { }
+    }
 }

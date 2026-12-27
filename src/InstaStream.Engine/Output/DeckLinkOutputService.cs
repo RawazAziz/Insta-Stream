@@ -91,7 +91,8 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
     private int _selectedDeviceIndex;
     private DeckLinkVideoMode _currentMode = DeckLinkVideoMode.HD1080p25;
     private bool _disposed;
-    private bool _loggedSendFailure;
+    private bool _loggedVideoFailure;
+    private bool _loggedAudioFailure;
 
     public bool EnableSoftLimiter { get; set; } = true;
     public bool IsAvailable => _isAvailable;
@@ -220,7 +221,8 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 {
                     DisableOutputLocked();
                     _isEnabled = false;
-                    _loggedSendFailure = false;
+                    _loggedVideoFailure = false;
+                    _loggedAudioFailure = false;
                     pendingStatus = SetStatusLocked(_isAvailable
                         ? $"DeckLink OFF: {ActiveDeviceName}"
                         : "DeckLink: No playback card detected");
@@ -246,7 +248,8 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 }
 
                 _isEnabled = true;
-                _loggedSendFailure = false;
+                _loggedVideoFailure = false;
+                _loggedAudioFailure = false;
                 var spec = VideoModeCatalog.Resolve(_currentMode);
                 pendingStatus = SetStatusLocked($"DeckLink ON: {ActiveDeviceName} ({spec.ShortCode})");
                 SendBlackFrameLocked(_currentMode);
@@ -458,9 +461,9 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
             }
             catch (Exception ex)
             {
-                if (!_loggedSendFailure)
+                if (!_loggedAudioFailure)
                 {
-                    _loggedSendFailure = true;
+                    _loggedAudioFailure = true;
                     AppLog.Warn("DeckLinkOutput", $"SendAudioFrame error on '{ActiveDeviceName}'.", ex);
                 }
                 return;
@@ -510,9 +513,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 _videoStageCaps[slot] = totalBytes;
             }
 
-            uint* pPixels = (uint*)_videoStagePtrs[slot];
-            int count = targetW * targetH;
-            for (int i = 0; i < count; i++) pPixels[i] = 0xFF000000u;
+            new Span<uint>((uint*)_videoStagePtrs[slot], targetW * targetH).Fill(0xFF000000u);
 
             _videoReadySlot = slot;
             _videoWriteSlot = 1 - slot;
@@ -579,7 +580,8 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
 
     private unsafe void VideoWorkerLoop()
     {
-        using var boost = InstaStream.Engine.Playback.RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
+        // Keep video worker out of MMCSS "Pro Audio" so blitting/V-sync never starves audio output.
+        try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { }
         while (_workersRunning)
         {
             _videoSignal.WaitOne(100);
@@ -622,17 +624,17 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                 }
 
                 int dispHr = output.DisplayVideoFrameSync((IDeckLinkVideoFrame)_reusableFrame!);
-                if (dispHr < 0 && !_loggedSendFailure)
+                if (dispHr < 0 && !_loggedVideoFailure)
                 {
-                    _loggedSendFailure = true;
+                    _loggedVideoFailure = true;
                     AppLog.Warn("DeckLinkOutput", $"DisplayVideoFrameSync failed on '{ActiveDeviceName}': 0x{dispHr:X8}");
                 }
             }
             catch (Exception ex)
             {
-                if (!_loggedSendFailure)
+                if (!_loggedVideoFailure)
                 {
-                    _loggedSendFailure = true;
+                    _loggedVideoFailure = true;
                     AppLog.Warn("DeckLinkOutput", $"SendVideoFrame error on '{ActiveDeviceName}'.", ex);
                 }
             }
@@ -667,18 +669,18 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
                     if (_workersRunning && output != null && item.Ptr != IntPtr.Zero && item.Frames > 0)
                     {
                         int hr = output.WriteAudioSamplesSync(item.Ptr, (uint)item.Frames, out _);
-                        if (hr < 0 && !_loggedSendFailure)
+                        if (hr < 0 && !_loggedAudioFailure)
                         {
-                            _loggedSendFailure = true;
+                            _loggedAudioFailure = true;
                             AppLog.Warn("DeckLinkOutput", $"WriteAudioSamplesSync failed on '{ActiveDeviceName}': 0x{hr:X8}");
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    if (!_loggedSendFailure)
+                    if (!_loggedAudioFailure)
                     {
-                        _loggedSendFailure = true;
+                        _loggedAudioFailure = true;
                         AppLog.Warn("DeckLinkOutput", $"SendAudioFrame error on '{ActiveDeviceName}'.", ex);
                     }
                 }
@@ -712,9 +714,7 @@ public sealed class DeckLinkOutputService : IDeckLinkOutputService
             {
                 if (buffer.GetBytes(out IntPtr dstPtr) == 0 && dstPtr != IntPtr.Zero)
                 {
-                    uint* pPixels = (uint*)dstPtr;
-                    int count = _frameWidth * _frameHeight;
-                    for (int i = 0; i < count; i++) pPixels[i] = 0xFF000000u;
+                    new Span<uint>((uint*)dstPtr, _frameWidth * _frameHeight).Fill(0xFF000000u);
                 }
             }
             finally

@@ -56,6 +56,7 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
     private int _bufferedFrameBytes;
     private Task<int>? _pendingStartupRead;
     private TimeSpan _position = TimeSpan.Zero;
+    private TimeSpan _nextAudioPts = TimeSpan.Zero;
     private long _frameNumber;
     private long _audioFrameNumber;
     private bool _hasAudio;
@@ -252,6 +253,7 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
             _streamCts = cts;
             _attemptedAudioMapping = includeAudio;
             _position = TimeSpan.Zero;
+            _nextAudioPts = TimeSpan.Zero;
             _frameNumber = 0;
             _audioFrameNumber = 0;
             _hasAudio = false;
@@ -267,7 +269,7 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
         }
 
         // Wait up to 1.5s for initial video data or early ffmpeg exit instead of a blind 120ms delay.
-        Task<int> firstReadTask = proc.StandardOutput.BaseStream.ReadAsync(_frameScratch, 0, _frameBytes);
+        Task<int> firstReadTask = proc.StandardOutput.BaseStream.ReadAsync(_frameScratch, 0, _frameBytes, cts.Token);
         await Task.WhenAny(firstReadTask, Task.Delay(1500, cancellationToken)).ConfigureAwait(false);
 
         if (cancellationToken.IsCancellationRequested)
@@ -353,14 +355,26 @@ public sealed class FfmpegStreamDecoder : IMediaDecoder
                 }
 
                 var duration = TimeSpan.FromSeconds((double)samplesPerChunk / 48000.0);
-                var ts = TimeSpan.FromSeconds(_audioFrameNumber * 0.04);
-                var af = AudioFrame.AllocateFloat32(48000, 2, samplesPerChunk, ts, duration, _audioFrameNumber++, clearBuffer: false);
-                Marshal.Copy(buf, 0, af.Data, bytesPerChunk);
-
-                _audioQueue.Enqueue(af);
-                while (_audioQueue.Count > 32 && _audioQueue.TryDequeue(out var old))
+                TimeSpan ts;
+                lock (_lock)
                 {
-                    old.Dispose();
+                    if (!_isOpen || _disposed) return;
+                    if (_audioFrameNumber == 0 || Math.Abs((_nextAudioPts - _position).TotalMilliseconds) > 500)
+                        ts = _position;
+                    else
+                        ts = _nextAudioPts;
+                    _nextAudioPts = ts + duration;
+
+                    var af = AudioFrame.AllocateFloat32(48000, 2, samplesPerChunk, ts, duration, _audioFrameNumber++, clearBuffer: false);
+                    Marshal.Copy(buf, 0, af.Data, bytesPerChunk);
+
+                    _audioQueue.Enqueue(af);
+                    while (_audioQueue.Count > 32 && _audioQueue.TryDequeue(out var old))
+                    {
+                        old.Dispose();
+                        // Re-anchor audio PTS to video clock after dropping stale queued chunks.
+                        _nextAudioPts = _position;
+                    }
                 }
             }
         }

@@ -358,9 +358,14 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 if (_currentDecoder is MediaFoundationVideoDecoder mfDec)
                 {
                     mfDec.PreferredAudioTrackIndex = ResolveAudioTrackPreference(item.AudioTrack);
+                    await mfDec.OpenAsync(item.FilePath).ConfigureAwait(false);
+                    metadata = mfDec.LastOpenedMetadata ?? await mfDec.ReadMetadataAsync(item.FilePath).ConfigureAwait(false);
                 }
-                metadata = await _currentDecoder.ReadMetadataAsync(item.FilePath).ConfigureAwait(false);
-                await _currentDecoder.OpenAsync(item.FilePath).ConfigureAwait(false);
+                else
+                {
+                    metadata = await _currentDecoder.ReadMetadataAsync(item.FilePath).ConfigureAwait(false);
+                    await _currentDecoder.OpenAsync(item.FilePath).ConfigureAwait(false);
+                }
             }
 
             if (metadata.Duration > TimeSpan.Zero) item.Duration = metadata.Duration;
@@ -502,7 +507,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         {
             try
             {
-                using var boost = RealTimePriority.BoostCurrentThread("Pro Audio", ThreadPriority.AboveNormal);
+                // Keep video playback below "Pro Audio" so it never competes with audio engine / audiodg.exe.
+                using var boost = RealTimePriority.BoostCurrentThread("Playback", ThreadPriority.AboveNormal);
                 PlaybackLoop(token, generation).GetAwaiter().GetResult();
                 tcs.TrySetResult();
             }
@@ -528,6 +534,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         {
             if (State != PlaybackState.Playing) return;
             State = PlaybackState.Paused;
+            // Audio output clears its buffer on StopAsync, so rewind audio cursor to match video position on resume.
+            _lastAudioPosition = _position;
             _playbackGeneration++;
             _cts.Cancel();
         }
@@ -770,6 +778,12 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 : _currentItem.Duration;
             if (maxEnd > TimeSpan.Zero && position > maxEnd) position = maxEnd;
 
+            bool wasPlaying = State == PlaybackState.Playing;
+            if (wasPlaying)
+            {
+                await StopLoopOnlyAsync().ConfigureAwait(false);
+            }
+
             await _currentDecoder.SeekAsync(position).ConfigureAwait(false);
             _position = position;
             _lastAudioPosition = position;
@@ -779,7 +793,21 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             }
             (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
 
-            if (State == PlaybackState.Paused && _currentDecoder.HasVideo)
+            if (wasPlaying)
+            {
+                lock (_stateLock)
+                {
+                    if (!_disposed && State == PlaybackState.Playing && _currentDecoder != null)
+                    {
+                        _cts.Cancel();
+                        _cts.Dispose();
+                        _cts = new CancellationTokenSource();
+                        long gen = ++_playbackGeneration;
+                        _playbackTask = StartDedicatedPlaybackThread(_cts.Token, gen);
+                    }
+                }
+            }
+            else if (State == PlaybackState.Paused && _currentDecoder.HasVideo)
             {
                 using var previewFrame = await _currentDecoder.ReadNextFrameAsync().ConfigureAwait(false);
                 if (previewFrame != null)
@@ -893,7 +921,11 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
                 {
                     if (LoopClip)
                     {
-                        await SeekCoreAsync(item.InPoint).ConfigureAwait(false);
+                        await _currentDecoder.SeekAsync(item.InPoint, token).ConfigureAwait(false);
+                        _position = item.InPoint;
+                        _lastAudioPosition = item.InPoint;
+                        (_audioOutput as NAudioOutput)?.ClearBuffer();
+                        (_deckLinkOutput as DeckLinkOutputService)?.ResetAudioBuffer();
                         nextTargetElapsed = stopwatch.Elapsed;
                         hasPtsAnchor = false;
                         lastVideoPts = TimeSpan.MinValue;
@@ -987,8 +1019,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
                         if (_currentDecoder.HasAudio)
                         {
-                            // Keep a healthy 200 ms audio cushion ahead of video so short render/decode hiccups never crackle
-                            await PumpAudioUntilAsync(_position + TimeSpan.FromMilliseconds(200), token).ConfigureAwait(false);
+                            // Keep a healthy 300 ms audio cushion ahead of video so short render/decode hiccups never stutter
+                            await PumpAudioUntilAsync(_position + TimeSpan.FromMilliseconds(300), token).ConfigureAwait(false);
                         }
                         else
                         {
@@ -1351,15 +1383,25 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
             var dec = _decoderFactory.CreateDecoder(nextItem.FilePath);
             try
             {
+                MediaMetadata meta;
                 if (dec is MediaFoundationVideoDecoder mfDec)
                 {
                     mfDec.PreferredAudioTrackIndex = ResolveAudioTrackPreference(nextItem.AudioTrack);
+                    await mfDec.OpenAsync(nextItem.FilePath).ConfigureAwait(false);
+                    meta = mfDec.LastOpenedMetadata ?? await mfDec.ReadMetadataAsync(nextItem.FilePath).ConfigureAwait(false);
                 }
-                var meta = await dec.ReadMetadataAsync(nextItem.FilePath).ConfigureAwait(false);
-                await dec.OpenAsync(nextItem.FilePath).ConfigureAwait(false);
+                else
+                {
+                    meta = await dec.ReadMetadataAsync(nextItem.FilePath).ConfigureAwait(false);
+                    await dec.OpenAsync(nextItem.FilePath).ConfigureAwait(false);
+                }
 
                 lock (_preloadLock)
                 {
+                    if (_disposed)
+                    {
+                        return;
+                    }
                     _preloadedDecoder?.Dispose();
                     _preloadedDecoder = dec;
                     dec = null!;
@@ -1409,15 +1451,8 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
         if (_currentDecoder == null || !_currentDecoder.HasAudio) return;
 
         int pulled = 0;
-        var nAudioOut = _audioOutput as NAudioOutput;
         while (_lastAudioPosition <= targetTimestamp && pulled++ < 32 && !token.IsCancellationRequested)
         {
-            // Avoid bursting past WaveOut buffer headroom and silently dropping audio samples
-            if (nAudioOut != null && nAudioOut.BufferedDuration >= TimeSpan.FromMilliseconds(450))
-            {
-                break;
-            }
-
             var audioFrame = await _currentDecoder.ReadNextAudioFrameAsync(token).ConfigureAwait(false);
             if (audioFrame == null)
             {
@@ -1486,13 +1521,19 @@ public class FFmpegPlaybackEngine : IPlaybackEngine
 
         if (_audioOutput != null)
         {
+            bool skipLocalWrite = false;
             if (_audioOutput is NAudioOutput nAudioOut)
             {
                 nAudioOut.EnableSoftLimiter = EnableSoftLimiter;
+                // Gate only local speaker writes so a stalled Windows audio device never freezes NDI, DeckLink, or VU meters.
+                skipLocalWrite = nAudioOut.BufferedDuration >= TimeSpan.FromMilliseconds(700);
             }
-            _audioOutput.Volume = Math.Clamp(_volume * clipGain * _transitionAudioGain, 0.0, 2.0);
-            _audioOutput.IsMuted = _isMuted;
-            await _audioOutput.WriteAsync(audioFrame).ConfigureAwait(false);
+            if (!skipLocalWrite)
+            {
+                _audioOutput.Volume = Math.Clamp(_volume * clipGain * _transitionAudioGain, 0.0, 2.0);
+                _audioOutput.IsMuted = _isMuted;
+                await _audioOutput.WriteAsync(audioFrame).ConfigureAwait(false);
+            }
         }
 
         if (_ndiOutput is NdiOutputService ndiOut)

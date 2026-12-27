@@ -47,6 +47,8 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
     private IMFActivate? _activeCaptureActivate;
     private string? _currentFilePath;
 
+    public MediaMetadata? LastOpenedMetadata { get; private set; }
+
     /// <summary>
     /// 0-based audio stream track index (-1 = Auto/First audio stream).
     /// </summary>
@@ -388,6 +390,18 @@ public sealed class MediaFoundationVideoDecoder : IMediaDecoder
                     _audioChannels = streamConfig.Channels;
                     _audioBitsPerSample = streamConfig.BitsPerSample;
                     _audioIsFloat = streamConfig.IsFloat;
+
+                    string? scanLabel = _hasVideo ? ReadVideoScanLabel(reader) : null;
+                    string? audioSummary = _hasAudio ? ReadAudioFormatSummary(reader) : null;
+                    long fileSize = (!isCamera && !isNetworkUrl) ? new FileInfo(filePath).Length : 0;
+                    LastOpenedMetadata = new MediaMetadata(
+                        Duration: _duration,
+                        Width: _width,
+                        Height: _height,
+                        FrameRate: _frameRate,
+                        VideoCodec: scanLabel ?? (_hasVideo ? "Progressive" : null),
+                        AudioCodec: audioSummary ?? (_hasAudio ? "48.00KHz 2Ch 16Bits" : null),
+                        FileSize: fileSize);
 
                     lock (_readerLock)
                     {

@@ -298,7 +298,7 @@ public class SimulatedOutputDevice : IOutputDevice
         {
             EnsurePreviewBitmap(width, height);
             var bmp = _previewBitmap;
-            if (!_disposed && bmp != null)
+            if (!_disposed && bmp != null && bmp.PixelWidth == width && bmp.PixelHeight == height)
             {
                 bmp.Lock();
                 try
